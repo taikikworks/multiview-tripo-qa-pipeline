@@ -32,6 +32,14 @@ def main(argv: list[str] | None = None) -> int:
         else payload.get("expected_agents")
     )
 
+    sess: GateSession | None = None
+    if args.state_json:
+        try:
+            sess = GateSession(Path(args.state_json), args.asset_name, max_credits=payload.get("max_credits"))
+        except ValueError as exc:
+            print(json.dumps({"status": "CORRUPTED_STATE", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+
     if args.phase == "phase2":
         res = evaluate_phase2_round(
             geometry_report=payload.get("geometry_report"),
@@ -40,25 +48,46 @@ def main(argv: list[str] | None = None) -> int:
             max_rounds=int(payload.get("max_rounds", 3)),
             expected_agents=expected_agents,
         )
+        if sess is not None:
+            sess.record_evaluation(
+                res,
+                credits_delta=float(payload.get("credits_delta", 0.0)),
+                task_id=payload.get("task_id"),
+            )
     else:
-        res = evaluate_phase3_attempt(
-            blind_reports=payload.get("blind_reports", []),
-            reference_report=payload.get("reference_report"),
-            attempt_num=int(payload.get("attempt", 1)),
-            max_attempts=int(payload.get("max_attempts", 3)),
-            expected_agents=expected_agents,
-            credits_spent=float(payload.get("credits_spent", 0.0)),
-            max_credits=payload.get("max_credits"),
-            next_attempt_estimated_credits=float(payload.get("next_attempt_estimated_credits", 0.0)),
-        )
-
-    if args.state_json:
-        sess = GateSession(Path(args.state_json), args.asset_name, max_credits=payload.get("max_credits"))
-        sess.record_evaluation(
-            res,
-            credits_delta=float(payload.get("credits_delta", 0.0)),
-            task_id=payload.get("task_id"),
-        )
+        next_est_raw = payload.get("next_attempt_estimated_credits", 0.0)
+        next_est = None if next_est_raw is None else float(next_est_raw)
+        if sess is not None:
+            spent_override = (
+                float(payload["credits_spent"])
+                if "credits_spent" in payload and payload["credits_spent"] is not None
+                else None
+            )
+            res = sess.evaluate_and_record_phase3(
+                blind_reports=payload.get("blind_reports", []),
+                reference_report=payload.get("reference_report"),
+                attempt_num=int(payload.get("attempt", 1)),
+                max_attempts=int(payload.get("max_attempts", 3)),
+                expected_agents=expected_agents,
+                credits_spent_override=spent_override,
+                credits_delta=float(payload.get("credits_delta", 0.0)),
+                task_id=payload.get("task_id"),
+                max_credits=payload.get("max_credits"),
+                next_attempt_estimated_credits=next_est,
+            )
+        else:
+            res = evaluate_phase3_attempt(
+                blind_reports=payload.get("blind_reports", []),
+                reference_report=payload.get("reference_report"),
+                attempt_num=int(payload.get("attempt", 1)),
+                max_attempts=int(payload.get("max_attempts", 3)),
+                expected_agents=expected_agents,
+                credits_spent=float(payload.get("credits_spent", 0.0)),
+                credits_delta=float(payload.get("credits_delta", 0.0)),
+                task_id=payload.get("task_id"),
+                max_credits=payload.get("max_credits"),
+                next_attempt_estimated_credits=next_est,
+            )
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["status"] in ("PASS", "HUMAN_APPROVED") else 2

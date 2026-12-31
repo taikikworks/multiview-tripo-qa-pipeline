@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shlex
+import subprocess
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,25 @@ PART_SPLIT_DIR = PRESETS_DIR / "part_split"
 
 def _part_split_resource_root():
     return resources.files("multiview_qa").joinpath("presets", "part_split")
+
+
+def _resolve_packaged_file(*relative_parts: str) -> Path:
+    """Resolve a packaged file inside multiview_qa to a persistent on-disk absolute Path."""
+    res = resources.files("multiview_qa").joinpath(*relative_parts)
+    candidate = Path(str(res))
+    if candidate.is_file():
+        return candidate.resolve()
+    raise FileNotFoundError(
+        f"Packaged resource 'multiview_qa/{'/'.join(relative_parts)}' is missing or not backed by an on-disk file "
+        f"(resolved candidate: {candidate}). Reinstall the wheel/sdist package cleanly."
+    )
+
+
+def format_shell_command(argv: list[str]) -> str:
+    """Format an argument vector into a copy-pasteable shell command for the current OS."""
+    if os.name == "nt":
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
 
 
 def list_part_split_manifests() -> list[str]:
@@ -47,7 +69,12 @@ def load_part_split_manifest(name_or_path: str | Path) -> dict[str, Any]:
 
 
 def plan_part_split(subject: str, category: str | None = None) -> dict[str, Any]:
-    """Recommend whether to use single-pass 4-view generation or part-split assembly."""
+    """Recommend whether to use single-pass 4-view generation or part-split assembly.
+
+    Returns both `assembly_argv` (programmatic execution list) and `assembly_command`
+    (OS-quoted copy/paste string) referencing persistent absolute paths to the packaged
+    Blender assembly script and YAML manifest, without invoking Blender or importing `bpy`.
+    """
     risk = assess_risk(subject, category=category)
     text = f"{subject} {category or ''}".lower()
 
@@ -61,16 +88,33 @@ def plan_part_split(subject: str, category: str | None = None) -> dict[str, Any]
     manifest = load_part_split_manifest(manifest_name) if manifest_name and manifest_name in available else None
     should_split = risk["risk_level"] in ("EXTREME", "HIGH") or manifest is not None
 
+    assembly_argv: list[str] | None = None
+    assembly_command: str | None = None
+    if manifest_name and manifest is not None:
+        script_path = _resolve_packaged_file("blender", "blender_assemble_parts.py")
+        manifest_path = _resolve_packaged_file("presets", "part_split", f"{manifest_name}.yaml")
+        assembly_argv = [
+            "blender",
+            "-b",
+            "--factory-startup",
+            "--python-exit-code",
+            "1",
+            "-P",
+            str(script_path),
+            "--",
+            "--manifest",
+            str(manifest_path),
+            "--out-dir",
+            str(Path("out") / manifest_name),
+        ]
+        assembly_command = format_shell_command(assembly_argv)
+
     return {
         "subject": subject,
         "risk": risk,
         "recommend_part_split": should_split,
         "matched_manifest": manifest_name,
         "parts": manifest.get("parts", []) if manifest else [],
-        "assembly_command": (
-            f"blender -b --factory-startup --python-exit-code 1 -P scripts/blender_assemble_parts.py -- "
-            f"--manifest src/multiview_qa/presets/part_split/{manifest_name}.yaml --out-dir out/{manifest_name}"
-            if manifest_name
-            else None
-        ),
+        "assembly_argv": assembly_argv,
+        "assembly_command": assembly_command,
     }

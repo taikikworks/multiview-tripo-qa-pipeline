@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.2] - 2026-12-31
+
+### Fixed
+- **Safe Non-Destructive Blind Staging (`src/multiview_qa/qa/gate.py`):**
+  - Removed recursive `shutil.rmtree(staging_dir)` in `stage_blind_images()`. `staging_dir` is now treated strictly as the parent directory; each invocation creates an exclusive `blind_<unique>` subdirectory via `tempfile.mkdtemp()` so existing files, same-named `blind_01.png`, source files in the parent, and concurrent/prior runs are never deleted or overwritten.
+  - Raises `NotADirectoryError` if `staging_dir` points to an existing file, validates all source images before copying, and cleans up only files created during an aborted run.
+- **Unified Session Budget Enforcement (`providers/tripo.py`, `qa/gate.py`, `scripts/qa_gate.py`):**
+  - `TripoProvider.generate()` now forwards `session_budget` (`--session-budget`) and `session_spent` (`--session-spent`) using explicit `is not None` checks (preserving `0` as a valid cap) and surfaces budget-exceeded details (`rc=3`, estimate, cap, spent) without duplicating pricing tables.
+  - `scripts/qa_gate.py` now loads `--state-json` via `GateSession` *before* evaluating Phase 3 so persisted `max_credits` and `credits_spent` are enforced even when omitted from the input JSON. Added `GateSession.evaluate_and_record_phase3()` and shared `compute_effective_credit_charge()` so the current attempt's `credits_delta` is applied *before* deciding whether a paid retry fits within the remaining session budget, while skipping already-accounted `task_id`s to prevent double-counting.
+  - Corrupted `GateSession` state files now raise an error instead of resetting spend to `0`, conflicting caps enforce the stricter limit, and unknown `next_attempt_estimated_credits=None` halts automatic paid retries when a budget cap is active.
+  - **Migration note:** In Phase 3 calls with `--state-json`, treat `credits_spent` as prior cumulative spend (read automatically from state) and `credits_delta` + `task_id` as the current attempt's new charge; do not add `credits_delta` into `credits_spent` beforehand.
+- **Packaged Part-Split Blender Assembly Command (`part_split.py`, `blender/blender_assemble_parts.py`, `scripts/blender_assemble_parts.py`):**
+  - Moved the canonical Blender assembly script to `src/multiview_qa/blender/blender_assemble_parts.py` (bundled in wheel & sdist; `scripts/blender_assemble_parts.py` retained as a compatibility entrypoint; no `bpy` imported during normal CLI startup).
+  - `plan_part_split()` now resolves both `-P` and `--manifest` via `importlib.resources.files("multiview_qa")` to persistent absolute on-disk paths and returns both `assembly_argv` (programmatic list) and OS-quoted `assembly_command`.
+
+### Added
+- Added formal regression suite `tests/test_v052_fixes.py` covering safe blind staging, unified Provider/Runner/Gate session budget matrix, and out-of-tree `plan-parts` assembly paths (including spaces/Japanese/`#`).
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` job to verify `plan-parts` `-P`/`--manifest` file persistence for both laptop & weapon and `TripoProvider` session budget enforcement across wheel and sdist installs.
+
 ## [0.5.1] - 2026-12-31
 
 ### Fixed (P0 — Packaging, Billing Safety, Consensus Integrity & Budget Consistency)

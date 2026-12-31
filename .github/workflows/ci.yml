@@ -76,10 +76,11 @@ jobs:
             "$VENV/bin/multiview-qa" presets > presets.json
             "$VENV/bin/multiview-qa" inspect examples/sample_asset.glb --preset unity --html-out out/demo_report.html --json-out out/inspect.json
             "$VENV/bin/multiview-qa" check-views examples/sample_views --preset humanoid --json-out out/views.json
-            "$VENV/bin/multiview-qa" plan-parts "fictional 14-inch laptop" --json-out out/plan.json
+            "$VENV/bin/multiview-qa" plan-parts "fictional 14-inch laptop" --json-out out/plan_laptop.json
+            "$VENV/bin/multiview-qa" plan-parts "medieval longsword" --json-out out/plan_weapon.json
             "$VENV/bin/multiview-qa" benchmark-synthetic --json-out out/synth.json
 
-            # 2. Assert counts, verdicts, HTML relative GLB reference, non-empty parts, and TripoProvider dry_run
+            # 2. Assert counts, verdicts, HTML relative GLB reference, packaged assembly paths, and TripoProvider budgets
             "$VENV/bin/python" - <<'PY'
           import json, re
           from pathlib import Path
@@ -102,15 +103,42 @@ jobs:
           views = json.loads(Path("out/views.json").read_text(encoding="utf-8"))
           assert views["verdict"] == "PASS", f"Unexpected views verdict: {views}"
 
-          plan = json.loads(Path("out/plan.json").read_text(encoding="utf-8"))
-          assert len(plan["parts"]) > 0, f"Expected non-empty parts list: {plan}"
+          for fname, expected_parts in (("out/plan_laptop.json", 5), ("out/plan_weapon.json", 4)):
+            plan = json.loads(Path(fname).read_text(encoding="utf-8"))
+            assert len(plan["parts"]) == expected_parts, f"Expected {expected_parts} parts in {fname}: {plan}"
+            argv = plan.get("assembly_argv")
+            assert isinstance(argv, list) and plan.get("assembly_command"), f"Missing assembly_argv/command in {fname}"
+            for flag in ("-P", "--manifest"):
+              assert flag in argv, f"Missing {flag} in {argv}"
+              target = Path(argv[argv.index(flag) + 1])
+              assert target.is_file(), f"{fname}: {flag} path does not exist after CLI exit: {target}"
 
           synth = json.loads(Path("out/synth.json").read_text(encoding="utf-8"))
           assert synth["summary"]["f1_score"] >= 0.99, f"Unexpected synthetic F1: {synth}"
 
           prov = get_provider("tripo3d")
-          res = prov.generate(Path("examples/sample_views"), Path("out/provider_dry.glb"), dry_run=True, strict_views=True)
+          res = prov.generate(
+            Path("examples/sample_views"),
+            Path("out/provider_dry.glb"),
+            dry_run=True,
+            strict_views=True,
+            session_budget=120,
+            session_spent=60,
+          )
           assert res.status == "dry_run_ok", f"Unexpected provider dry_run status: {res}"
+          assert (res.metadata.get("session_budget"), res.metadata.get("session_spent")) == (120.0, 60.0), res.metadata
+          try:
+            prov.generate(
+              Path("examples/sample_views"),
+              Path("out/provider_over.glb"),
+              dry_run=True,
+              strict_views=True,
+              session_budget=110,
+              session_spent=60,
+            )
+            raise AssertionError("Expected RuntimeError when session budget exceeded")
+          except RuntimeError:
+            pass
           print("ALL OUT-OF-TREE ASSERTIONS PASSED!")
           PY
             cd "$REPO_DIR"

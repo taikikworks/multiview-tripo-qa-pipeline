@@ -29,7 +29,7 @@
 Installing from Git or a wheel bundles all 16 QA presets, 2 part-split manifests, and the synthetic benchmark directly inside the package (note: `pip install` does not unpack the repository's `examples/` folder into your current directory):
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.1"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.2"
 
 # 1. List all 16 built-in presets & 2 part-split manifests
 multiview-qa presets
@@ -37,7 +37,8 @@ multiview-qa presets
 # 2. Inspect any local GLB against Unity rules + generate an HTML report
 multiview-qa inspect path/to/your_model.glb --preset unity --html-out out/report.html
 
-# 3. Check pre-generation Image-to-3D risk & part-split plan
+# 3. Check pre-generation Image-to-3D risk & get a ready-to-run part-split Blender command
+#    (returns both `assembly_argv` and `assembly_command` pointing to packaged absolute paths)
 multiview-qa risk "fictional 14-inch laptop"
 multiview-qa plan-parts "fictional 14-inch laptop"
 
@@ -76,17 +77,26 @@ Set `TRIPO_API_KEY` (or put it in `.env`; see `.env.example`):
 # Check credit balance without specifying paths
 python scripts/tripo_multiview_runner.py --balance-only
 
-# Submit 4 views (accepts 01_front..04_right OR front..right) with budget cap & resume state
+# Submit 4 views (accepts 01_front..04_right OR front..right) with single-task & session budget caps
+#   --max-credits    : single-task cap
+#   --session-budget : total session budget across attempts (GateSession.max_credits)
+#   --session-spent  : cumulative credits already spent prior to this attempt
 python scripts/tripo_multiview_runner.py \
   --input-dir ./views \
   --out-glb ./out/raw_tripo.glb \
   --strict-views \
   --max-credits 60 \
+  --session-budget 120 \
+  --session-spent 60 \
   --output-json ./out/tripo_summary.json
 
 # If interrupted during polling/download, resume without re-billing:
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
+
+> **Session Budget & Blind Staging Safety (`v0.5.2`):**
+> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`, `tripo_runner`, and `GateSession` / `scripts/qa_gate.py` share consistent budget accounting: `credits_spent` tracks prior cumulative spend, `credits_delta` + `task_id` adds the current attempt's charge once (deduplicated by `task_id`), and automatic paid retries halt with `BUDGET_EXCEEDED` (`do_not_regenerate_asset=true`) whenever `effective_spent + next_attempt_estimated_credits > session_budget`.
+> - `stage_blind_images(source_images, staging_dir)` treats `staging_dir` strictly as a parent folder and creates an exclusive per-run `blind_<unique>` subdirectory—existing files, prior runs, and source images are never deleted or overwritten.
 
 ### 2. Render 8-View Headless QA Contact Sheet
 ```bash

@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.1"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.2"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -36,6 +36,7 @@ multiview-qa presets
 multiview-qa inspect path/to/your_model.glb --preset unity --html-out out/report.html
 
 # 3. 課金前に失敗リスクとパーツ分割案を判定
+#    （通常インストール後も任意ディレクトリから実行できる絶対パスの `assembly_argv` / `assembly_command` を返します）
 multiview-qa risk "fictional 14-inch laptop"
 multiview-qa plan-parts "fictional 14-inch laptop"
 
@@ -74,17 +75,26 @@ python scripts/tripo_multiview_runner.py \
 # 入出力パス指定なしで残高だけ確認
 python scripts/tripo_multiview_runner.py --balance-only
 
-# 4 面画像（01_front..04_right または front..right 両対応）を予算上限付きで送信
+# 4 面画像（01_front..04_right または front..right 両対応）を単発上限・セッション総予算付きで送信
+#   --max-credits    : 単発タスクの上限
+#   --session-budget : セッション全体の総予算（GateSession.max_credits と対応）
+#   --session-spent  : 今回送信前の累計消費済みクレジット
 python scripts/tripo_multiview_runner.py \
   --input-dir ./views \
   --out-glb ./out/raw_tripo.glb \
   --strict-views \
   --max-credits 60 \
+  --session-budget 120 \
+  --session-spent 60 \
   --output-json ./out/tripo_summary.json
 
 # 途中で中断した場合、再課金せずタスクを復旧
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
+
+> **セッション予算とブラインド作業フォルダの保護 (`v0.5.2`):**
+> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`・Runner・`GateSession` / `scripts/qa_gate.py` は共通の予算ルールを参照します。`credits_spent` は今回分を含める前の累計、`credits_delta`＋`task_id` は今回の新規消費（同一 `task_id` は二重計上せずスキップ）として扱い、`今回分を含む累計 + 次回見積 > 総予算` の場合は `BUDGET_EXCEEDED`（`do_not_regenerate_asset=true`）で有料再生成を停止します。
+> - `stage_blind_images(source_images, staging_dir)` は `staging_dir` を親ディレクトリとして扱い、実行ごとに排他的な `blind_<unique>` サブディレクトリを作成します。既存ファイルや過去実行・元画像を削除・上書きしません。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影
 ```bash
