@@ -161,8 +161,13 @@ def rasterize_uv_occupancy(mesh: bpy.types.Mesh, res: int) -> tuple[np.ndarray, 
     return mask, counts, edges_img
 
 
-def dilate_uv_padding_fast(img: np.ndarray, mask: np.ndarray, passes: int = 16) -> np.ndarray:
-    """Memory-lean 4-neighbor + diagonal alternating UV island dilation."""
+def dilate_uv_padding_fast(
+    img: np.ndarray,
+    mask: np.ndarray,
+    passes: int = 16,
+    fallback_fill: tuple[float, ...] | None = None,
+) -> np.ndarray:
+    """Memory-lean 4-neighbor + diagonal alternating UV island dilation with safe background fill."""
     out = img.astype(np.float32, copy=True)
     valid = mask.astype(bool, copy=True)
     h, w = valid.shape
@@ -175,7 +180,6 @@ def dilate_uv_padding_fast(img: np.ndarray, mask: np.ndarray, passes: int = 16) 
             break
         acc.fill(0.0)
         cnt.fill(0.0)
-        # 4-cardinal neighbors (and diagonals on even steps) using slices instead of np.roll copies
         shifts = [(-1, 0), (1, 0), (0, -1), (0, 1)]
         if step % 2 == 0:
             shifts.extend([(-1, -1), (-1, 1), (1, -1), (1, 1)])
@@ -204,6 +208,15 @@ def dilate_uv_padding_fast(img: np.ndarray, mask: np.ndarray, passes: int = 16) 
         for ch in range(c):
             out[:, :, ch][fill] = acc[:, :, ch][fill] * inv
         valid[fill] = True
+
+    # Fill any remaining unreached gutter background so mipmaps & texture QA never see dead black voids
+    if (~valid).any():
+        if fallback_fill is not None:
+            for ch in range(c):
+                out[:, :, ch][~valid] = fallback_fill[min(ch, len(fallback_fill) - 1)]
+        elif mask.any():
+            for ch in range(c):
+                out[:, :, ch][~valid] = float(out[:, :, ch][mask].mean())
     return out
 
 
@@ -272,19 +285,13 @@ def wire_pbr(ob: bpy.types.Object, name: str, tex_paths: dict[str, Path], normal
         return node
 
     t_alb = add_img(tex_paths["Albedo"], "sRGB")
-    t_ao = add_img(tex_paths["AO"], "Non-Color")
     t_ms = add_img(tex_paths["MetallicSmoothness"], "Non-Color")
     t_rgh = add_img(tex_paths["Roughness"], "Non-Color")
     t_nrm = add_img(tex_paths["Normal"], "Non-Color")
     t_coat = add_img(tex_paths["CoatMask"], "Non-Color")
 
-    mix_ao = nt.nodes.new("ShaderNodeMix")
-    mix_ao.data_type = "RGBA"
-    mix_ao.blend_type = "MULTIPLY"
-    mix_ao.inputs["Factor"].default_value = 0.25
-    nt.links.new(t_alb.outputs["Color"], mix_ao.inputs["A"])
-    nt.links.new(t_ao.outputs["Color"], mix_ao.inputs["B"])
-    nt.links.new(mix_ao.outputs["Result"], bsdf.inputs["Base Color"])
+    # Link Albedo directly to Principled BSDF Base Color so BOTH FBX and GLB direct exporters preserve it
+    nt.links.new(t_alb.outputs["Color"], bsdf.inputs["Base Color"])
 
     sep_ms = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(t_ms.outputs["Color"], sep_ms.inputs["Color"])
@@ -758,7 +765,9 @@ def main() -> int:
     alb_pad = dilate_uv_padding_fast(lin_to_srgb(alb_lin[:, :, :3]), pad_seed, args.padding_passes)
     met_pad = dilate_uv_padding_fast(np.clip(met_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes)
     rgh_pad = dilate_uv_padding_fast(np.clip(rgh_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes)
-    nrm_pad = dilate_uv_padding_fast(np.clip(nrm_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes)
+    nrm_pad = dilate_uv_padding_fast(
+        np.clip(nrm_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes, fallback_fill=(0.5, 0.5, 1.0)
+    )
     ao_pad = dilate_uv_padding_fast(np.clip(ao_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes)
 
     if args.coat_mode == "none":

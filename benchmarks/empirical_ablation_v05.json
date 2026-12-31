@@ -1,0 +1,1167 @@
+{
+  "version": "0.5.0",
+  "date": "2026-12-31",
+  "total_assets": 7,
+  "total_categories": 7,
+  "v05_tripo_credits_spent": 180,
+  "assets": [
+    {
+      "id": "medieval_knight",
+      "name": "Medieval Heavy Knight",
+      "category": "humanoid",
+      "style": "Stylized Dark-Fantasy PBR",
+      "release": "v0.1.0",
+      "preflight_risk": {
+        "level": "LOW_MEDIUM",
+        "score": 0.35
+      },
+      "phase2": {
+        "rounds": 3,
+        "status": "PASS",
+        "geo_score_10": 9.18,
+        "blind_votes": "3/3 OK"
+      },
+      "phase3": {
+        "attempts": 1,
+        "status": "PASS",
+        "ref_score_10": 9.06,
+        "silhouette_iou_range": [
+          0.92,
+          0.946
+        ],
+        "credits": 60
+      },
+      "phase5": {
+        "triangles": 29997,
+        "height_m": 1.85,
+        "non_manifold_before": 76318,
+        "non_manifold_after": 7342,
+        "rig_bones": 18,
+        "direct_reimport_qa": "legacy_v01"
+      },
+      "outcome": "PASS"
+    },
+    {
+      "id": "triceratops",
+      "name": "Triceratops",
+      "category": "dinosaur",
+      "style": "Hyper-Photorealistic Museum VFX",
+      "release": "v0.1.0",
+      "preflight_risk": {
+        "level": "MEDIUM",
+        "score": 0.5
+      },
+      "phase2": {
+        "rounds": 3,
+        "status": "PASS_AFTER_HUMAN_FIX",
+        "geo_score_10": 9.38,
+        "blind_votes": "3/3 OK"
+      },
+      "phase3": {
+        "attempts": 1,
+        "status": "PASS",
+        "ref_score_10": 9.28,
+        "silhouette_iou_range": [
+          0.935,
+          0.964
+        ],
+        "credits": 60
+      },
+      "phase5": {
+        "triangles": 29999,
+        "height_m": 7.5,
+        "non_manifold_before": 51202,
+        "non_manifold_after": 4,
+        "rig_bones": 21,
+        "direct_reimport_qa": "legacy_v01"
+      },
+      "outcome": "PASS"
+    },
+    {
+      "id": "slr_camera",
+      "name": "Classic 35mm SLR Camera",
+      "category": "hard_surface",
+      "style": "Precision Product (Unbranded)",
+      "release": "v0.1.0",
+      "preflight_risk": {
+        "level": "HIGH",
+        "score": 0.75
+      },
+      "phase2": {
+        "rounds": 3,
+        "status": "HUMAN_APPROVED",
+        "geo_score_10": 9.22,
+        "blind_votes": "2/3 OK"
+      },
+      "phase3": {
+        "attempts": 1,
+        "status": "HYBRID_HUMAN_APPROVED",
+        "ref_score_10": null,
+        "silhouette_iou_range": [
+          0.94,
+          0.959
+        ],
+        "credits": 60
+      },
+      "phase5": {
+        "triangles": 44813,
+        "height_m": 0.095,
+        "non_manifold_before": 94048,
+        "non_manifold_after": 11379,
+        "rig_bones": 0,
+        "direct_reimport_qa": "legacy_v01"
+      },
+      "outcome": "HUMAN_APPROVED"
+    },
+    {
+      "id": "fictional_laptop",
+      "name": "Fictional 14-Inch Laptop",
+      "category": "difficult_hinged",
+      "style": "Industrial Photorealistic",
+      "release": "v0.1.0",
+      "preflight_risk": {
+        "level": "EXTREME",
+        "score": 0.95
+      },
+      "phase2": {
+        "rounds": 1,
+        "status": "PASS",
+        "geo_score_10": null,
+        "blind_votes": "3/3 OK"
+      },
+      "phase3": {
+        "attempts": 3,
+        "status": "ESCALATED",
+        "ref_score_10": null,
+        "silhouette_iou_range": null,
+        "credits": 180
+      },
+      "phase5": {
+        "triangles": 8016,
+        "height_m": 0.21,
+        "non_manifold_before": null,
+        "non_manifold_after": 0,
+        "rig_bones": 0,
+        "direct_reimport_qa": "blender_rebuild"
+      },
+      "outcome": "ESCALATED"
+    },
+    {
+      "id": "wooden_armchair",
+      "name": "Mid-Century Oak Armchair",
+      "category": "furniture",
+      "style": "Photorealistic Product PBR",
+      "release": "v0.5.0",
+      "preflight_risk": {
+        "level": "MEDIUM_HIGH",
+        "score": 0.58
+      },
+      "phase2": {
+        "rounds": 2,
+        "status": "PASS",
+        "quant_verdict": "PASS",
+        "mirror_iou": 1.0,
+        "height_drift_pct": 0.0,
+        "blind_votes": "3/3 OK"
+      },
+      "phase3": {
+        "attempts": 1,
+        "status": "PASS",
+        "ref_score_10": 9.3,
+        "silhouette_iou_range": [
+          0.997,
+          0.9985
+        ],
+        "credits": 60,
+        "duration_s": 161.0
+      },
+      "phase5": {
+        "triangles": 19992,
+        "height_m": 0.78,
+        "non_manifold_before": 89858,
+        "non_manifold_after": 1991,
+        "pinholes_filled": 66,
+        "rig_bones": 0,
+        "direct_reimport_qa": "PASS",
+        "texture_qa": "PASS",
+        "mesh_qa_score_10": 9.4,
+        "lods_min_iou": {
+          "LOD0": 1.0,
+          "LOD1": 0.9951,
+          "LOD2": 0.9864,
+          "LOD3": 0.9698
+        },
+        "collision_tris": 362
+      },
+      "outcome": "PASS"
+    },
+    {
+      "id": "battle_axe",
+      "name": "Viking Bearded Battle Axe",
+      "category": "weapon",
+      "style": "Realistic Forged Steel & Ash PBR",
+      "release": "v0.5.0",
+      "preflight_risk": {
+        "level": "MEDIUM",
+        "score": 0.5
+      },
+      "phase2": {
+        "rounds": 3,
+        "status": "HUMAN_APPROVED",
+        "quant_verdict": "PASS",
+        "mirror_iou": 0.9749,
+        "height_drift_pct": 0.0,
+        "blind_votes": "1/3 OK (2-3% tip variance)"
+      },
+      "phase3": {
+        "attempts": 1,
+        "status": "PASS",
+        "ref_score_10": 9.0,
+        "silhouette_iou_range": [
+          0.926,
+          0.9443
+        ],
+        "credits": 60,
+        "duration_s": 288.0
+      },
+      "phase5": {
+        "triangles": 15000,
+        "height_m": 0.72,
+        "non_manifold_before": 33316,
+        "non_manifold_after": 468,
+        "pinholes_filled": 6,
+        "rig_bones": 0,
+        "direct_reimport_qa": "PASS",
+        "texture_qa": "PASS",
+        "mesh_qa_score_10": 9.4,
+        "lods_min_iou": {
+          "LOD0": 1.0,
+          "LOD1": 0.9931,
+          "LOD2": 0.9616,
+          "LOD3": 0.9313
+        },
+        "lod0_lod1_compare": {
+          "verdict": "PASS",
+          "p95_pct": 1.2852,
+          "min_iou": 0.9957
+        },
+        "collision_tris": 622
+      },
+      "outcome": "PASS_WITH_P2_HUMAN_APPROVED"
+    },
+    {
+      "id": "shiba_inu",
+      "name": "Red Shiba Inu",
+      "category": "quadruped",
+      "style": "Photorealistic Animal PBR",
+      "release": "v0.5.0",
+      "preflight_risk": {
+        "level": "LOW_MEDIUM",
+        "score": 0.35
+      },
+      "phase2": {
+        "rounds": 3,
+        "status": "HUMAN_APPROVED_AFTER_QUANT_FIX",
+        "quant_verdict": "PASS",
+        "mirror_iou": 0.9952,
+        "height_drift_pct": 0.0,
+        "blind_votes": "0/3 before Left fix -> Quant PASS 0.9952"
+      },
+      "phase3": {
+        "attempts": 1,
+        "status": "PASS",
+        "ref_score_10": 8.9,
+        "silhouette_iou_range": [
+          0.9934,
+          0.9944
+        ],
+        "credits": 60,
+        "duration_s": 393.0
+      },
+      "phase5": {
+        "triangles": 28000,
+        "height_m": 0.45,
+        "non_manifold_before": 49024,
+        "non_manifold_after": 24,
+        "pinholes_filled": 0,
+        "rig_bones": 21,
+        "rig_unassigned_verts": 0,
+        "rig_over_4_influences": 0,
+        "rig_volume_delta_pct": -0.7369,
+        "direct_reimport_qa": "PASS",
+        "texture_qa": "PASS",
+        "mesh_qa_score_10": 9.4,
+        "lods_min_iou": {
+          "LOD0": 1.0,
+          "LOD1": 0.9966,
+          "LOD2": 0.9843,
+          "LOD3": 0.9627
+        },
+        "collision_tris": 648
+      },
+      "outcome": "PASS_WITH_P2_HUMAN_APPROVED"
+    }
+  ],
+  "ablation_snapshots_count": 14,
+  "ablation_records": [
+    {
+      "asset": "wooden_armchair_p2_r1",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "Far-side 3rd leg stub + front/back perspective ground mismatch"
+    },
+    {
+      "asset": "wooden_armchair_p2_r1",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 0.0,
+      "note": "Far-side 3rd leg stub + front/back perspective ground mismatch"
+    },
+    {
+      "asset": "wooden_armchair_p2_r1",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "Far-side 3rd leg stub + front/back perspective ground mismatch"
+    },
+    {
+      "asset": "wooden_armchair_p2_r1",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "Far-side 3rd leg stub + front/back perspective ground mismatch"
+    },
+    {
+      "asset": "wooden_armchair_p2_r1",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "Far-side 3rd leg stub + front/back perspective ground mismatch"
+    },
+    {
+      "asset": "wooden_armchair_p2_r2",
+      "condition": "A_no_qa",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "Clean 4-leg orthographic turnaround (Quant PASS, 3/3 OK)"
+    },
+    {
+      "asset": "wooden_armchair_p2_r2",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 60.0,
+      "note": "Clean 4-leg orthographic turnaround (Quant PASS, 3/3 OK)"
+    },
+    {
+      "asset": "wooden_armchair_p2_r2",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 60.0,
+      "note": "Clean 4-leg orthographic turnaround (Quant PASS, 3/3 OK)"
+    },
+    {
+      "asset": "wooden_armchair_p2_r2",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 60.0,
+      "note": "Clean 4-leg orthographic turnaround (Quant PASS, 3/3 OK)"
+    },
+    {
+      "asset": "wooden_armchair_p2_r2",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 60.0,
+      "note": "Clean 4-leg orthographic turnaround (Quant PASS, 3/3 OK)"
+    },
+    {
+      "asset": "battle_axe_p2_r1",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "3D physical leather grip helix reversed on 03_back (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r1",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 60.0,
+      "note": "3D physical leather grip helix reversed on 03_back (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r1",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "3D physical leather grip helix reversed on 03_back (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r1",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "3D physical leather grip helix reversed on 03_back (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r1",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "3D physical leather grip helix reversed on 03_back (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r2",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "02_left blade profile ~15% oversized vertically (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r2",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 60.0,
+      "note": "02_left blade profile ~15% oversized vertically (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r2",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "02_left blade profile ~15% oversized vertically (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r2",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "02_left blade profile ~15% oversized vertically (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r2",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "02_left blade profile ~15% oversized vertically (Agent B false-passed!)"
+    },
+    {
+      "asset": "battle_axe_p2_r3",
+      "condition": "A_no_qa",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "Cosmetic 2-3% tip variance only; Quant PASS (IoU 0.9749) -> yielded 9.00/10 Tripo A1"
+    },
+    {
+      "asset": "battle_axe_p2_r3",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 60.0,
+      "note": "Cosmetic 2-3% tip variance only; Quant PASS (IoU 0.9749) -> yielded 9.00/10 Tripo A1"
+    },
+    {
+      "asset": "battle_axe_p2_r3",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "Cosmetic 2-3% tip variance only; Quant PASS (IoU 0.9749) -> yielded 9.00/10 Tripo A1"
+    },
+    {
+      "asset": "battle_axe_p2_r3",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": false,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "Cosmetic 2-3% tip variance only; Quant PASS (IoU 0.9749) -> yielded 9.00/10 Tripo A1"
+    },
+    {
+      "asset": "battle_axe_p2_r3",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": true,
+      "duration_s": 95.0,
+      "credits": 60.0,
+      "note": "Cosmetic 2-3% tip variance only; Quant PASS (IoU 0.9749) -> yielded 9.00/10 Tripo A1"
+    },
+    {
+      "asset": "shiba_inu_p2_r1",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "1.2-ear-height tail elevation contradiction (Agent B false-passed!)"
+    },
+    {
+      "asset": "shiba_inu_p2_r1",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 60.0,
+      "note": "1.2-ear-height tail elevation contradiction (Agent B false-passed!)"
+    },
+    {
+      "asset": "shiba_inu_p2_r1",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "1.2-ear-height tail elevation contradiction (Agent B false-passed!)"
+    },
+    {
+      "asset": "shiba_inu_p2_r1",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "1.2-ear-height tail elevation contradiction (Agent B false-passed!)"
+    },
+    {
+      "asset": "shiba_inu_p2_r1",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "1.2-ear-height tail elevation contradiction (Agent B false-passed!)"
+    },
+    {
+      "asset": "shiba_inu_p2_r2",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "03_back tail dropped ~5% too low + mirrored 04_right"
+    },
+    {
+      "asset": "shiba_inu_p2_r2",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 0.0,
+      "note": "03_back tail dropped ~5% too low + mirrored 04_right"
+    },
+    {
+      "asset": "shiba_inu_p2_r2",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "03_back tail dropped ~5% too low + mirrored 04_right"
+    },
+    {
+      "asset": "shiba_inu_p2_r2",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "03_back tail dropped ~5% too low + mirrored 04_right"
+    },
+    {
+      "asset": "shiba_inu_p2_r2",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "03_back tail dropped ~5% too low + mirrored 04_right"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_raw",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "Left/Right profile mismatch caught quantitatively (mirror_iou=0.8621 < 0.92)"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_raw",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 0.0,
+      "note": "Left/Right profile mismatch caught quantitatively (mirror_iou=0.8621 < 0.92)"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_raw",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 0.0,
+      "note": "Left/Right profile mismatch caught quantitatively (mirror_iou=0.8621 < 0.92)"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_raw",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "Left/Right profile mismatch caught quantitatively (mirror_iou=0.8621 < 0.92)"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_raw",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 0.0,
+      "note": "Left/Right profile mismatch caught quantitatively (mirror_iou=0.8621 < 0.92)"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_fixed",
+      "condition": "A_no_qa",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 45.0,
+      "credits": 60.0,
+      "note": "02_left rebuilt to strict 0-deg -> Quant PASS (mirror_iou=0.9952) -> 8.90/10 Tripo A1"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_fixed",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 65.0,
+      "credits": 60.0,
+      "note": "02_left rebuilt to strict 0-deg -> Quant PASS (mirror_iou=0.9952) -> 8.90/10 Tripo A1"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_fixed",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 80.0,
+      "credits": 60.0,
+      "note": "02_left rebuilt to strict 0-deg -> Quant PASS (mirror_iou=0.9952) -> 8.90/10 Tripo A1"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_fixed",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 85.0,
+      "credits": 60.0,
+      "note": "02_left rebuilt to strict 0-deg -> Quant PASS (mirror_iou=0.9952) -> 8.90/10 Tripo A1"
+    },
+    {
+      "asset": "shiba_inu_p2_r3_fixed",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": true,
+      "duration_s": 95.0,
+      "credits": 60.0,
+      "note": "02_left rebuilt to strict 0-deg -> Quant PASS (mirror_iou=0.9952) -> 8.90/10 Tripo A1"
+    },
+    {
+      "asset": "wooden_armchair_p3_a1",
+      "condition": "A_no_qa",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 161.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: 9/9 slats separated, 4/4 PASS (Ref 9.30/10)"
+    },
+    {
+      "asset": "wooden_armchair_p3_a1",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 185.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: 9/9 slats separated, 4/4 PASS (Ref 9.30/10)"
+    },
+    {
+      "asset": "wooden_armchair_p3_a1",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 200.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: 9/9 slats separated, 4/4 PASS (Ref 9.30/10)"
+    },
+    {
+      "asset": "wooden_armchair_p3_a1",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 205.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: 9/9 slats separated, 4/4 PASS (Ref 9.30/10)"
+    },
+    {
+      "asset": "wooden_armchair_p3_a1",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 235.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: 9/9 slats separated, 4/4 PASS (Ref 9.30/10)"
+    },
+    {
+      "asset": "battle_axe_p3_a1",
+      "condition": "A_no_qa",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 288.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: straight blade + knotwork relief, 4/4 PASS (Ref 9.00/10)"
+    },
+    {
+      "asset": "battle_axe_p3_a1",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 312.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: straight blade + knotwork relief, 4/4 PASS (Ref 9.00/10)"
+    },
+    {
+      "asset": "battle_axe_p3_a1",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 328.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: straight blade + knotwork relief, 4/4 PASS (Ref 9.00/10)"
+    },
+    {
+      "asset": "battle_axe_p3_a1",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 333.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: straight blade + knotwork relief, 4/4 PASS (Ref 9.00/10)"
+    },
+    {
+      "asset": "battle_axe_p3_a1",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 365.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: straight blade + knotwork relief, 4/4 PASS (Ref 9.00/10)"
+    },
+    {
+      "asset": "shiba_inu_p3_a1",
+      "condition": "A_no_qa",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 393.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: curled tail + 4x5-pad paws, 4/4 PASS (Ref 8.90/10)"
+    },
+    {
+      "asset": "shiba_inu_p3_a1",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 417.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: curled tail + 4x5-pad paws, 4/4 PASS (Ref 8.90/10)"
+    },
+    {
+      "asset": "shiba_inu_p3_a1",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 433.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: curled tail + 4x5-pad paws, 4/4 PASS (Ref 8.90/10)"
+    },
+    {
+      "asset": "shiba_inu_p3_a1",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 438.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: curled tail + 4x5-pad paws, 4/4 PASS (Ref 8.90/10)"
+    },
+    {
+      "asset": "shiba_inu_p3_a1",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": false,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 470.0,
+      "credits": 0.0,
+      "note": "Tripo3D v3.1 Attempt 1: curled tail + 4x5-pad paws, 4/4 PASS (Ref 8.90/10)"
+    },
+    {
+      "asset": "fictional_laptop_p3_a1_a3",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 240.0,
+      "credits": 60.0,
+      "note": "Tripo3D thin-plate clamshell fusion/occlusion across 3/3 attempts"
+    },
+    {
+      "asset": "fictional_laptop_p3_a1_a3",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 2,
+      "human_intervened": true,
+      "duration_s": 720.0,
+      "credits": 180.0,
+      "note": "Tripo3D thin-plate clamshell fusion/occlusion across 3/3 attempts"
+    },
+    {
+      "asset": "fictional_laptop_p3_a1_a3",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 2,
+      "human_intervened": true,
+      "duration_s": 760.0,
+      "credits": 180.0,
+      "note": "Tripo3D thin-plate clamshell fusion/occlusion across 3/3 attempts"
+    },
+    {
+      "asset": "fictional_laptop_p3_a1_a3",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 2,
+      "human_intervened": true,
+      "duration_s": 770.0,
+      "credits": 180.0,
+      "note": "Tripo3D thin-plate clamshell fusion/occlusion across 3/3 attempts"
+    },
+    {
+      "asset": "fictional_laptop_p3_a1_a3",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 2,
+      "human_intervened": true,
+      "duration_s": 800.0,
+      "credits": 180.0,
+      "note": "Tripo3D thin-plate clamshell fusion/occlusion across 3/3 attempts"
+    },
+    {
+      "asset": "wooden_armchair_p5_pre_fix_fbx",
+      "condition": "A_no_qa",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 150.0,
+      "credits": 0.0,
+      "note": "Direct FBX white albedo (Mix node) + 37.6% black UV gutter caught by Phase 5 QA"
+    },
+    {
+      "asset": "wooden_armchair_p5_pre_fix_fbx",
+      "condition": "B_1agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 150.0,
+      "credits": 0.0,
+      "note": "Direct FBX white albedo (Mix node) + 37.6% black UV gutter caught by Phase 5 QA"
+    },
+    {
+      "asset": "wooden_armchair_p5_pre_fix_fbx",
+      "condition": "C_3agent_blind",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 150.0,
+      "credits": 0.0,
+      "note": "Direct FBX white albedo (Mix node) + 37.6% black UV gutter caught by Phase 5 QA"
+    },
+    {
+      "asset": "wooden_armchair_p5_pre_fix_fbx",
+      "condition": "D_quant_3agent",
+      "ground_truth_defective": true,
+      "gate_rejected": false,
+      "retries": 0,
+      "human_intervened": false,
+      "duration_s": 150.0,
+      "credits": 0.0,
+      "note": "Direct FBX white albedo (Mix node) + 37.6% black UV gutter caught by Phase 5 QA"
+    },
+    {
+      "asset": "wooden_armchair_p5_pre_fix_fbx",
+      "condition": "E_full_quant_3p1_p5",
+      "ground_truth_defective": true,
+      "gate_rejected": true,
+      "retries": 1,
+      "human_intervened": false,
+      "duration_s": 175.0,
+      "credits": 0.0,
+      "note": "Direct FBX white albedo (Mix node) + 37.6% black UV gutter caught by Phase 5 QA"
+    }
+  ],
+  "ablation_summary": {
+    "conditions": {
+      "A_no_qa": {
+        "samples": 14,
+        "tp": 0,
+        "fp": 0,
+        "tn": 6,
+        "fn": 8,
+        "defect_detection_rate": 0.0,
+        "false_pass_rate": 1.0,
+        "false_reject_rate": 0.0,
+        "f1_score": 0.0,
+        "pass_rate": 1.0,
+        "avg_retries": 0.0,
+        "human_intervention_rate": 0.0,
+        "avg_duration_s": 116.93,
+        "avg_credits": 42.86,
+        "credits_per_good_pass": 100.0
+      },
+      "B_1agent_blind": {
+        "samples": 14,
+        "tp": 4,
+        "fp": 0,
+        "tn": 6,
+        "fn": 4,
+        "defect_detection_rate": 0.5,
+        "false_pass_rate": 0.5,
+        "false_reject_rate": 0.0,
+        "f1_score": 0.6667,
+        "pass_rate": 0.7143,
+        "avg_retries": 0.357,
+        "human_intervention_rate": 0.0714,
+        "avg_duration_s": 169.21,
+        "avg_credits": 38.57,
+        "credits_per_good_pass": 90.0
+      },
+      "C_3agent_blind": {
+        "samples": 14,
+        "tp": 7,
+        "fp": 1,
+        "tn": 5,
+        "fn": 1,
+        "defect_detection_rate": 0.875,
+        "false_pass_rate": 0.125,
+        "false_reject_rate": 0.1667,
+        "f1_score": 0.875,
+        "pass_rate": 0.4286,
+        "avg_retries": 0.643,
+        "human_intervention_rate": 0.0714,
+        "avg_duration_s": 185.07,
+        "avg_credits": 21.43,
+        "credits_per_good_pass": 60.0
+      },
+      "D_quant_3agent": {
+        "samples": 14,
+        "tp": 7,
+        "fp": 1,
+        "tn": 5,
+        "fn": 1,
+        "defect_detection_rate": 0.875,
+        "false_pass_rate": 0.125,
+        "false_reject_rate": 0.1667,
+        "f1_score": 0.875,
+        "pass_rate": 0.4286,
+        "avg_retries": 0.643,
+        "human_intervention_rate": 0.0714,
+        "avg_duration_s": 190.07,
+        "avg_credits": 21.43,
+        "credits_per_good_pass": 60.0
+      },
+      "E_full_quant_3p1_p5": {
+        "samples": 14,
+        "tp": 8,
+        "fp": 0,
+        "tn": 6,
+        "fn": 0,
+        "defect_detection_rate": 1.0,
+        "false_pass_rate": 0.0,
+        "false_reject_rate": 0.0,
+        "f1_score": 1.0,
+        "pass_rate": 0.4286,
+        "avg_retries": 0.643,
+        "human_intervention_rate": 0.2143,
+        "avg_duration_s": 202.14,
+        "avg_credits": 25.71,
+        "credits_per_good_pass": 60.0
+      }
+    }
+  }
+}

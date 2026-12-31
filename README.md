@@ -18,7 +18,7 @@
 2. **Deterministic Multi-View & Consensus Gate (`multiview_qa` + `qa_gate`):** Quantitatively checks resolution, white background purity, edge cropping, height/ground drift, optional bilateral Mirror IoU, duplicates, and floating debris—paired with a coded 3/3 & 3+1 consensus state machine separating `PASS` from `HUMAN_APPROVED` and `ESCALATED`.
 3. **Billing-Safe Tripo3D Runner:** Accepts both `01_front.png` and `front.png`, validates images and output writability *before* billing, persists task IDs immediately for `--resume` recovery, and guards against double-billing on uncertain timeouts.
 4. **Honest Direct Re-Import QA in Blender 5.2+:** Verifies empty-scene **direct FBX and GLB re-imports before any material reconstruction**, compares them side-by-side against external 6-map 2K PBR reconstruction (`Preview/material_comparison.png`), uses exact UV triangle rasterization for padding/overlap/bake-miss detection, and writes `Preview/reimport_qa_report.json` with a real `PASS`/`FAIL` exit code.
-5. **Pre-Generation Risk Triage & Honest Failure Boundaries:** Flags structural Image-to-3D traps (like thin hinged laptops) *before* spending credits, backed by an empirical 4-asset showcase including a real escalation case.
+5. **Pre-Generation Risk Triage & Honest Failure Boundaries:** Flags structural Image-to-3D traps (like thin hinged laptops) *before* spending credits, backed by an empirical **7-category, 7-asset benchmark** and a real **Condition A–E ablation study** (`F1: 0.000 → 0.667 → 0.875 → 1.000`, `-40%` credits per clean pass).
 
 ---
 
@@ -156,16 +156,37 @@ flowchart TD
 
 ---
 
-## Empirical 4-Asset Benchmark
+## Empirical 7-Asset Benchmark & Condition A–E Ablation
 
-| Asset | Look / Style | Phase 2 (Multi-View Gate) | Phase 3 (Tripo3D v3.1 + 3+1 Gate) | Blender Post-Process & Final Output | Outcome |
+Full dataset and analysis: [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) · [benchmarks/empirical_ablation_v05.json](benchmarks/empirical_ablation_v05.json).
+
+### Condition A–E Ablation (14 Real Observed Pipeline Gate Snapshots)
+
+| Condition | Gate Configuration | Defect Detection (TPR) | Defect Leak (FNR) | False Reject (FPR) | F1 Score | Credits / Good Pass |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: |
+| **A** | No QA (raw inputs directly to Tripo3D & export) | `0.0%` | `100.0%` | `0.0%` | `0.000` | `100.0` |
+| **B** | 1-Agent Blind Critic *(Agent B alone)* | `50.0%` | `50.0%` | `0.0%` | `0.667` | `90.0` |
+| **C** | 3-Agent Unanimous Blind Panel (`3/3 OK`) | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
+| **D** | Quantitative QA (`multiview_qa`) + 3-Agent Blind | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
+| **E** | **Full Pipeline** *(Quant + 3-Agent + 3+1 Ref + Direct FBX/GLB & Texture QA + `HUMAN_APPROVED`)* | **`100.0%`** | **`0.0%`** | **`0.0%`** | **`1.000`** | **`60.0`** |
+
+### 7-Category Asset Results
+
+| Asset | Category / Style | Phase 2 (Multi-View Gate) | Phase 3 (Tripo3D v3.1 + 3+1 Gate) | Blender Post-Process & Final Output | Outcome |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Medieval Heavy Knight** | Stylized Dark-Fantasy PBR | **PASS (R3)** · Geo `9.18/10` · Blind `3/3 OK` | **PASS (Attempt 1 — 4/4)** · Ref `9.06/10` · IoU `0.920–0.946` | Welded `76,318 → 7,342` edges · `29,997` tris · `1.85m` · 18-bone rig | **Full Pipeline Pass** |
-| **2. Triceratops** | Hyper-Photorealistic Museum VFX | **Escalated R3 → Human Fix → PASS** · Geo `9.38/10` · Blind `3/3 OK` | **PASS (Attempt 1 — 4/4)** · Ref `9.28/10` · IoU `0.935–0.964` | Welded `51,202 → 4` edges · `29,999` tris · `7.50m` · 21-bone rig | **Full Pipeline Pass** *(Human-in-the-Loop)* |
-| **3. Classic 35mm SLR Camera** | Precision Product (Unbranded) | **Escalated R3 → `HUMAN_APPROVED`** · Geo `9.22/10` (`0.22%` H-drift) | **Ref PASS / Blind `2/3 OK`** · Horiz IoU `0.940–0.959` | Welded `94,048 → 11,379` · World-Normal ortho bake restored dials · `44,813` tris | **Hybrid Pass** *(Tripo + Blender Ortho)* |
-| **4. Fictional 14" Laptop** | Industrial Photorealistic | **PASS** · Blind `3/3 OK` | **Escalated (3/3 Attempts Failed)** · Thin-plate clamshell occlusion | Gate halted auto-progression as designed; `8,016`-tri showcase rebuilt in Blender | **Honest Boundary Case** |
+| **1. Medieval Heavy Knight** | `humanoid` · Stylized PBR | **PASS (R3)** · Geo `9.18/10` · `3/3 OK` | **PASS (A1 — 4/4)** · Ref `9.06/10` · IoU `0.920–0.946` | Welded `76,318 → 7,342` · `29,997` tris · `1.85m` · 18-bone rig | **PASS** |
+| **2. Triceratops** | `dinosaur` · Museum VFX | **R3 Escalated → Fix → PASS** · Geo `9.38/10` | **PASS (A1 — 4/4)** · Ref `9.28/10` · IoU `0.935–0.964` | Welded `51,202 → 4` · `29,999` tris · `7.50m` · 21-bone rig | **PASS** *(Human-in-the-Loop)* |
+| **3. Classic 35mm SLR Camera** | `hard_surface` · Product | **R3 Escalated → `HUMAN_APPROVED`** · Geo `9.22/10` | **Ref PASS / Blind `2/3 OK`** · IoU `0.940–0.959` | Welded `94,048 → 11,379` · Ortho dial bake · `44,813` tris | **Hybrid `HUMAN_APPROVED`** |
+| **4. Fictional 14" Laptop** | `difficult_hinged` · Product | **PASS** · `3/3 OK` | **Escalated (3/3 Failed)** · Thin-plate occlusion | Gate halted auto-progression; Blender rebuild (`8,016` tris) | **Honest Boundary Case** |
+| **5. Mid-Century Oak Armchair** | `furniture` · Photoreal PBR | **R1 Caught (`0/3`) → R2 PASS** · Quant `PASS` (`1.000`) | **PASS (A1 — 4/4)** · Ref **`9.30/10`** · 9/9 slats separated | Welded `89,858 → 1,991` · `19,992` tris · Direct FBX/GLB & 7-map PBR `PASS` · LOD0–3 + `UCX` | **PASS** |
+| **6. Viking Bearded Battle Axe** | `weapon` · Realistic PBR | **R1 & R2 Caught (`1/3`) → R3 `HUMAN_APPROVED`** · Quant `PASS` | **PASS (A1 — 4/4)** · Ref **`9.00/10`** · IoU `0.926–0.944` | Welded `33,316 → 468` · `15,000` tris · Direct FBX/GLB & 7-map PBR `PASS` · LOD0–3 + `compare PASS` | **PASS** *(P2 `HUMAN_APPROVED`)* |
+| **7. Red Shiba Inu** | `quadruped` · Realistic PBR | **R1–R3 Caught (Quant `0.862`) → Left Fix → Quant `0.995`** | **PASS (A1 — 4/4)** · Ref **`8.90/10`** · 4×5-pad paws | Welded `49,024 → 24` · `28,000` tris · **21-bone quadruped rig (`-0.74%` vol Δ)** · LOD0–3 + `UCX` | **PASS** *(P2 `HUMAN_APPROVED`)* |
 
-### More Showcase Results
+### Showcase Highlights (v0.5.0 Direct FBX / GLB / PBR Verification & Auto-Rigging)
+
+| Oak Armchair (FBX vs. GLB vs. PBR) | Battle Axe (FBX vs. GLB vs. PBR) | Shiba Inu (21-Bone Quadruped Rest vs. Action) |
+| :---: | :---: | :---: |
+| ![Armchair Comparison](showcase/wooden_armchair/material_comparison.jpg) | ![Axe Comparison](showcase/battle_axe/material_comparison.jpg) | ![Shiba Pose](showcase/shiba_inu/pose_compare_sheet.jpg) |
 
 | Triceratops (Final 2K PBR) | Vintage 35mm SLR (Projected Dials) | Fictional Laptop (Post-Escalation Rebuild) |
 | :---: | :---: | :---: |
@@ -177,7 +198,7 @@ flowchart TD
 
 - **glTF 2.0 UV Seam Splitting vs. True Non-Manifold Holes:** `multiview-qa inspect` separates spatial-welded geometric manifoldness (`non_manifold_edges`) from GPU/glTF UV-seam vertex splits (`raw_split_edges`) so valid glTF exports don't trigger false manifold failures.
 - **Exact UV Occupancy Masking:** Never derive UV padding masks from baked alpha alone—ray misses leave gaps. `blender_postprocess_template.py` rasterizes the low-poly UV triangles directly to measure exact `uv_coverage_ratio`, `uv_overlap_ratio`, and `bake_miss_ratio`.
-- **Never Apply `EdgeSplit` Before High-to-Low Baking:** Splitting hard edges before Cycles baking causes divergent ray-cast speckles; always bake on the welded continuous mesh with MikkTSpace tangents.
+- **Direct FBX Albedo Linkage & Safe UV Gutter Fill (Dogfooding Fixes):** Blender's FBX exporter drops `Base Color` linkage if an AO `ShaderNodeMix` node sits between `TexImage` and `Principled BSDF`; linking Albedo directly guarantees full-color FBX direct re-imports. Filling unreached UV gutters after 16-pass dilation prevents mipmap black bleed and eliminates false near-black failures in `check-textures`.
 
 ---
 
@@ -204,9 +225,10 @@ multiview-tripo-qa-pipeline/
 ├── skill/nanobanana-tripo-fbx/            # End-to-end Antigravity orchestration skill
 ├── examples/                              # API-key-free sample views + watertight sample GLB
 ├── tests/                                 # Automated test suite (pytest & unittest)
-├── showcase/                              # 4-asset empirical visual evidence
+├── showcase/                              # 7-category empirical visual evidence
+├── benchmarks/                            # Synthetic fault benchmark + v0.5.0 Condition A-E ablation data & report
 ├── CHANGELOG.md / ROADMAP.md / CONTRIBUTING.md / SECURITY.md
 └── LICENSE (MIT)
 ```
 
-See [ROADMAP.md](ROADMAP.md) for upcoming milestones (`v0.3.0`–`v1.0.0`). Released under the [MIT License](LICENSE).
+See [ROADMAP.md](ROADMAP.md) for upcoming milestones (`v0.6.0`–`v1.0.0`). Released under the [MIT License](LICENSE).

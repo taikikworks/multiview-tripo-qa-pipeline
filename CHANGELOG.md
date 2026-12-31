@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **7-Category Empirical Benchmark & Condition A–E Ablation Study**:
+  - Added 3 end-to-end live Tripo3D v3.1 + Blender 5.2+ showcase assets across new categories: **Mid-Century Oak Armchair** (`furniture`), **Viking Bearded Battle Axe** (`weapon`), and **Red Shiba Inu** (`quadruped` with 21-bone auto-rigged Rest vs Action pose verification, `-0.74%` volume delta). All 3/3 passed Tripo3D Attempt 1 (`4/4` unanimous) after Phase 2 caught defects prior to billing (`180` total credits).
+  - Published `benchmarks/empirical_ablation_v05.json` and `benchmarks/BENCHMARK_REPORT.md` documenting 14 real observed pipeline gate snapshots across Conditions A–E (`F1: 0.000 -> 0.667 -> 0.875 -> 1.000`, reducing Tripo3D credits per good pass by `-40%` vs No QA and `-33%` vs 1-Agent).
+  - Added `tests/test_empirical_benchmark.py` verifying dataset schema, showcase asset presence, and exact recomputation parity with `evaluate_ablation_experiment()`.
+
+### Fixed
+- **`scripts/blender_postprocess_template.py` (Real Dogfooding Fixes Caught by Phase 5 QA)**:
+  - Fixed FBX direct re-import rendering white albedo by linking `T_<Name>_Albedo.png` directly to `Principled BSDF -> Base Color` (removing the intermediate `ShaderNodeMix` AO node that Blender's FBX exporter cannot serialize). Verified full-color FBX/GLB/External-PBR parity across all 3 new showcase assets.
+  - Fixed `dilate_uv_padding_fast()` to fill remaining unreached UV gutter pixels with mean valid texture color (or neutral flat tangent normal `(0.5, 0.5, 1.0)` for Normal maps), preventing black mipmap bleed and resolving false `near_black_ratio` failures in `multiview-qa check-textures`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
