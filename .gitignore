@@ -1,0 +1,23 @@
+# Secrets & local environment
+.env
+*.local
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Blender temporary / heavy binary working files
+*.blend
+*.blend1
+optix7cache.db*
+
+# Heavy raw Tripo outputs & temporary staging directories
+tripo_assets/
+_blind_review/
+_tmp_qa/
+*.glb
+*.fbx
+!showcase/**/*.png
+!showcase/**/*.jpg
