@@ -7,8 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-_SRC = Path(__file__).resolve().parent.parent / "src"
-if _SRC.is_dir() and str(_SRC) not in sys.path:
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _SCRIPTS_DIR]
+_SRC = _SCRIPTS_DIR.parent / "src"
+if _SRC.is_dir():
     sys.path.insert(0, str(_SRC))
 
 from multiview_qa.qa.gate import GateSession, evaluate_phase2_round, evaluate_phase3_attempt  # noqa: E402
