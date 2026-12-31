@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **Part-Split Generation & Blender Automated Assembly QA**:
+  - `src/multiview_qa/part_split.py` + `multiview-qa plan-parts "<subject>"` recommending part-split assembly for high-risk thin-plate/articulated assets.
+  - Declarative assembly manifests under `presets/part_split/` (`laptop_assembly.yaml`, `weapon_assembly.yaml`).
+  - `scripts/blender_assemble_parts.py`: Blender 5.2+ automated sub-part assembler with parent-child floating-gap detection, AABB interpenetration check, 4-view assembly preview, and `Preview/assembly_qa_report.json`.
+- **Complete 16-Preset Library & 10-Critic Roster**:
+  - Added 9 remaining presets (`insect`, `bird`, `fish`, `weapon`, `furniture`, `vehicle`, `architecture`, `godot`, `web`).
+  - Added 3 remaining specialist critics (`anatomy-critic.md`, `mechanical-critic.md`, `game-ready-critic.md`) wired into `consensus.select_specialists`.
+- **Multi-Vendor Critic Adapter & Provider Registry**:
+  - `src/multiview_qa/qa/multi_model.py`: Unified Gemini / OpenAI / Anthropic / Mock blind panel runner feeding directly into `evaluate_cross_model_panel`.
+  - `src/multiview_qa/providers/registry.py` & `meshy.py` + `multiview-qa providers` CLI command.
+- **OSS Community & Governance**:
+  - `CITATION.cff`, `ASSETS.md`, `docs/troubleshooting.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request}.md`, `.github/PULL_REQUEST_TEMPLATE.md`.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

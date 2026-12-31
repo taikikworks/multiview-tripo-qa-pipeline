@@ -1,0 +1,62 @@
+name: FictionalLaptop14
+category: hard_surface
+description: 5-part clamshell laptop assembly resolving 4-view Image-to-3D thin-plate occlusion.
+qa:
+  max_parent_gap_m: 0.008
+  max_part_overlap_ratio: 0.35
+  max_z_min_abs_m: 0.01
+parts:
+  - id: keyboard_base
+    parent: null
+    generator: procedural_box
+    size_m: [0.312, 0.220, 0.012]
+    location_m: [0.0, 0.0, 0.006]
+    rotation_deg: [0.0, 0.0, 0.0]
+    bevel_m: 0.002
+    material:
+      base_color: [0.48, 0.50, 0.53]
+      metallic: 0.85
+      roughness: 0.30
+  - id: hinge
+    parent: keyboard_base
+    generator: procedural_cylinder
+    size_m: [0.220, 0.010, 0.010]
+    location_m: [0.0, 0.106, 0.013]
+    rotation_deg: [0.0, 90.0, 0.0]
+    material:
+      base_color: [0.20, 0.21, 0.23]
+      metallic: 0.90
+      roughness: 0.25
+  - id: display_lid
+    parent: hinge
+    generator: procedural_box
+    size_m: [0.312, 0.006, 0.212]
+    location_m: [0.0, 0.136, 0.114]
+    rotation_deg: [-16.0, 0.0, 0.0]
+    bevel_m: 0.0015
+    material:
+      base_color: [0.46, 0.48, 0.51]
+      metallic: 0.85
+      roughness: 0.28
+  - id: keyboard_deck
+    parent: keyboard_base
+    generator: procedural_box
+    size_m: [0.270, 0.106, 0.003]
+    location_m: [0.0, 0.024, 0.0125]
+    rotation_deg: [0.0, 0.0, 0.0]
+    bevel_m: 0.0005
+    material:
+      base_color: [0.10, 0.11, 0.12]
+      metallic: 0.05
+      roughness: 0.52
+  - id: touchpad
+    parent: keyboard_base
+    generator: procedural_box
+    size_m: [0.112, 0.068, 0.0015]
+    location_m: [0.0, -0.068, 0.0125]
+    rotation_deg: [0.0, 0.0, 0.0]
+    bevel_m: 0.0003
+    material:
+      base_color: [0.38, 0.40, 0.43]
+      metallic: 0.30
+      roughness: 0.24

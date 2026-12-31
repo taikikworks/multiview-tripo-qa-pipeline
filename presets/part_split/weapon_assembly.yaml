@@ -1,0 +1,50 @@
+name: LongswordAssembly
+category: weapon
+description: 4-part medieval longsword assembly separating blade, crossguard, grip, and pommel.
+qa:
+  max_parent_gap_m: 0.010
+  max_part_overlap_ratio: 0.40
+  max_z_min_abs_m: 0.01
+parts:
+  - id: pommel
+    parent: null
+    generator: procedural_cylinder
+    size_m: [0.048, 0.048, 0.050]
+    location_m: [0.0, 0.0, 0.025]
+    rotation_deg: [0.0, 0.0, 0.0]
+    material:
+      base_color: [0.58, 0.59, 0.62]
+      metallic: 0.92
+      roughness: 0.26
+  - id: grip
+    parent: pommel
+    generator: procedural_cylinder
+    size_m: [0.032, 0.024, 0.200]
+    location_m: [0.0, 0.0, 0.145]
+    rotation_deg: [0.0, 0.0, 0.0]
+    material:
+      base_color: [0.22, 0.13, 0.08]
+      metallic: 0.05
+      roughness: 0.72
+  - id: crossguard
+    parent: grip
+    generator: procedural_box
+    size_m: [0.220, 0.026, 0.024]
+    location_m: [0.0, 0.0, 0.252]
+    rotation_deg: [0.0, 0.0, 0.0]
+    bevel_m: 0.004
+    material:
+      base_color: [0.60, 0.61, 0.64]
+      metallic: 0.92
+      roughness: 0.24
+  - id: blade
+    parent: crossguard
+    generator: procedural_box
+    size_m: [0.046, 0.009, 0.860]
+    location_m: [0.0, 0.0, 0.690]
+    rotation_deg: [0.0, 0.0, 0.0]
+    bevel_m: 0.002
+    material:
+      base_color: [0.76, 0.78, 0.81]
+      metallic: 0.96
+      roughness: 0.18

@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from multiview_qa.config import REPO_ROOT, list_presets
+from multiview_qa.part_split import list_part_split_manifests, plan_part_split
+from multiview_qa.providers import list_providers
 from multiview_qa.qa.compare import compare_meshes
 from multiview_qa.qa.mesh import inspect_mesh
 from multiview_qa.qa.multiview import evaluate_multiview_dir
@@ -132,7 +134,19 @@ def cmd_benchmark_synthetic(args: argparse.Namespace) -> int:
 
 
 def cmd_presets(_args: argparse.Namespace) -> int:
-    print(json.dumps({"presets": list_presets()}, indent=2))
+    print(json.dumps({"presets": list_presets(), "part_split_manifests": list_part_split_manifests()}, indent=2))
+    return 0
+
+
+def cmd_plan_parts(args: argparse.Namespace) -> int:
+    res = plan_part_split(args.subject, category=args.category)
+    _write_json(args.json_out, res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_providers(_args: argparse.Namespace) -> int:
+    print(json.dumps({"providers": list_providers()}, indent=2))
     return 0
 
 
@@ -196,8 +210,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json-out", help="Write benchmark JSON to path")
     p_bench.set_defaults(func=cmd_benchmark_synthetic)
 
-    p_pr = sub.add_parser("presets", help="List available QA presets")
+    p_pr = sub.add_parser("presets", help="List available QA presets and part-split manifests")
     p_pr.set_defaults(func=cmd_presets)
+
+    p_pp = sub.add_parser("plan-parts", help="Assess risk and recommend part-split assembly plan")
+    p_pp.add_argument("subject", help="Subject description (e.g. 'fictional 14-inch laptop', 'longsword')")
+    p_pp.add_argument("--category", help="Optional category hint")
+    p_pp.add_argument("--json-out", help="Write JSON output to path")
+    p_pp.set_defaults(func=cmd_plan_parts)
+
+    p_pv = sub.add_parser("providers", help="List registered 3D generation/input providers")
+    p_pv.set_defaults(func=cmd_providers)
     return ap
 
 

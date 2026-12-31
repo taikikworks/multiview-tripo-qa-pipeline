@@ -1,0 +1,25 @@
+name: web
+category: engine_web
+views: 4
+target_tris: 15000
+texture_resolution: 1024
+normal_format: opengl
+packing: orm
+geometry:
+  bilateral_symmetry: false
+  allow_open_boundaries: true
+qa:
+  max_height_drift_pct: 2.0
+  max_ground_drift_pct: 1.5
+  min_mirror_iou: 0.0
+  min_bg_white_ratio: 0.95
+  max_non_manifold_ratio: 0.10
+  max_degenerate_faces: 30
+  max_loose_verts: 0
+  max_uv_overlap_ratio: 0.05
+  min_uv_coverage: 0.35
+  max_z_min_abs_m: 0.015
+  max_retries: 2
+rigging:
+  enabled: true
+  max_bone_influences: 4

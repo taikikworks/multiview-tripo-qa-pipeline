@@ -5,14 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 CATEGORY_SPECIALISTS: dict[str, list[str]] = {
-    "humanoid": ["topology-critic", "texture-critic", "rigging-critic", "export-critic"],
-    "quadruped": ["topology-critic", "texture-critic", "rigging-critic", "export-critic"],
-    "dinosaur": ["topology-critic", "texture-critic", "rigging-critic", "export-critic"],
-    "insect": ["topology-critic", "texture-critic", "rigging-critic", "export-critic"],
-    "hard_surface": ["topology-critic", "texture-critic", "export-critic"],
-    "engine_unity": ["topology-critic", "texture-critic", "export-critic"],
-    "engine_unreal": ["topology-critic", "texture-critic", "export-critic"],
-    "engine_mobile": ["topology-critic", "texture-critic", "export-critic"],
+    "humanoid": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic", "game-ready-critic"],
+    "quadruped": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic", "game-ready-critic"],
+    "dinosaur": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic", "game-ready-critic"],
+    "insect": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic", "game-ready-critic"],
+    "bird": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic"],
+    "fish": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic"],
+    "weapon": ["mechanical-critic", "topology-critic", "texture-critic", "export-critic"],
+    "furniture": ["mechanical-critic", "topology-critic", "texture-critic", "export-critic"],
+    "vehicle": ["mechanical-critic", "topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
+    "hard_surface": ["mechanical-critic", "topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
+    "architecture": ["mechanical-critic", "topology-critic", "texture-critic", "export-critic"],
+    "engine_unity": ["topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
+    "engine_unreal": ["topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
+    "engine_godot": ["topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
+    "engine_web": ["topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
+    "engine_mobile": ["topology-critic", "texture-critic", "export-critic", "game-ready-critic"],
 }
 
 

@@ -1,0 +1,25 @@
+name: vehicle
+category: vehicle
+views: 6
+target_tris: 50000
+texture_resolution: 2048
+normal_format: opengl
+geometry:
+  bilateral_symmetry: true
+  allow_open_boundaries: true
+  expected_ground_contacts: 4
+qa:
+  max_height_drift_pct: 1.5
+  max_ground_drift_pct: 1.0
+  min_mirror_iou: 0.92
+  min_bg_white_ratio: 0.96
+  max_non_manifold_ratio: 0.18
+  max_degenerate_faces: 80
+  max_loose_verts: 0
+  max_uv_overlap_ratio: 0.05
+  min_uv_coverage: 0.35
+  max_z_min_abs_m: 0.015
+  max_retries: 2
+rigging:
+  enabled: true
+  max_bone_influences: 4

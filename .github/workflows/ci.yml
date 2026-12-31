@@ -26,7 +26,9 @@ jobs:
       - name: Verify offline CLI examples & synthetic fault benchmark (no API key required)
         run: |
           multiview-qa presets
+          multiview-qa providers
           multiview-qa risk "fictional 14-inch laptop"
+          multiview-qa plan-parts "fictional 14-inch laptop"
           multiview-qa check-views examples/sample_views --preset humanoid
           multiview-qa inspect examples/sample_asset.glb --preset unity --html-out /tmp/ci_report.html
           multiview-qa compare examples/sample_asset.glb examples/sample_asset.glb
