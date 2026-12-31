@@ -2,14 +2,16 @@
 
 Performs:
 1. Deterministic orientation (-Y forward, +Z up) and real-world scale normalization (Z_min = 0.000 m)
-2. Configurable UV seam split welding with over-weld collapse detection + bounded pinhole fill
+2. Geometry-preserving UV seam weld separating identical-coordinate split merges from true shape collapse
+   (measures distinct position loss, face loss, surface area delta, vertex displacement, and part fusion)
 3. Target triangle budget decimation (skipped automatically if already <= target_tris) + 2K UV atlas
-4. Exact UV triangle rasterization mask (no alpha dependency!) + UV overlap & coverage metrics
+4. Exact pixel-center UV triangle rasterization + dedicated alpha-independent Emission hit-mask pass
+   separating true interior bake ray misses, 1-px UV boundary differences, and outside UV gutters
 5. High-to-Low Cycles 2K PBR 6-map bake supporting multi-material & no-texture GLBs,
-   OpenGL/DirectX normal switching, explicit CPU/GPU device selection, bake ray-miss detection,
-   and memory-efficient UV island dilation padding
-6. Static FBX + GLB export
+   OpenGL/DirectX normal switching, explicit CPU/GPU device selection, and memory-efficient dilation padding
+6. Static FBX + GLB export with direct Principled BSDF Base Color & Metallic texture linkage
 7. Mandatory empty-scene DIRECT re-import QA for BOTH FBX and GLB (before any material rebuild),
+   per-channel Principled BSDF socket inspection (Base Color, Metallic, Roughness, Normal),
    side-by-side comparison against external PBR reconstruction, full diagnostic Preview/ suite,
    structured Preview/reimport_qa_report.json, and non-zero exit code on FAIL.
 
@@ -34,6 +36,7 @@ import bmesh
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector
+from mathutils.kdtree import KDTree
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,7 +53,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--tex-res", type=int, default=2048, help="Texture atlas resolution (default: 2048)")
     ap.add_argument("--cage-ratio", type=float, default=0.004, help="Bake cage extrusion ratio of max_dim (default: 0.004)")
     ap.add_argument("--weld-dist-ratio", type=float, default=0.00025, help="Weld merge distance as ratio of max_dim (default: 0.00025)")
-    ap.add_argument("--max-weld-collapse-ratio", type=float, default=0.75, help="Fail/warn threshold for fraction of verts removed by weld")
+    ap.add_argument(
+        "--max-weld-collapse-ratio",
+        type=float,
+        default=0.15,
+        help="Max allowed fraction of DISTINCT spatial positions collapsed by weld (default: 0.15)",
+    )
     ap.add_argument("--fill-holes-max-sides", type=int, default=8, help="Fill only tiny pinhole loops <= N edges (0 disables hole fill)")
     ap.add_argument("--normal-format", choices=["opengl", "directx"], default="opengl", help="Normal map green channel convention")
     ap.add_argument("--device", choices=["auto", "cpu", "cuda", "optix", "hip", "metal"], default="auto", help="Cycles compute device")
@@ -60,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--bake-samples", type=int, default=16, help="Cycles samples for baking (default: 16)")
     ap.add_argument("--qa-samples", type=int, default=32, help="Cycles samples for QA renders (default: 32)")
     ap.add_argument("--qa-res", type=int, default=640, help="QA render tile resolution (default: 640)")
-    ap.add_argument("--max-bake-miss-ratio", type=float, default=0.05, help="Max allowed unbaked pixel ratio inside UV area (default: 0.05)")
+    ap.add_argument("--max-bake-miss-ratio", type=float, default=0.05, help="Max allowed interior unbaked pixel ratio inside UV area (default: 0.05)")
     ap.add_argument("--max-uv-overlap-ratio", type=float, default=0.05, help="Max allowed UV overlap ratio (default: 0.05)")
     ap.add_argument("--no-fail-on-qa", action="store_true", help="Exit 0 even if QA verdict is FAIL")
     return ap.parse_args(argv)
@@ -112,53 +120,94 @@ def save_grid(tiles_or_paths: list[Path | np.ndarray], out_path: Path, cols: int
     write_png(out_path, canvas)
 
 
-def rasterize_uv_occupancy(mesh: bpy.types.Mesh, res: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Rasterize low-poly mesh UVs directly into occupancy mask, overlap count, and wireframe layout."""
+def erode_mask_4n(mask: np.ndarray) -> np.ndarray:
+    """Return strict interior pixels whose 4-connected neighbors are also inside mask."""
+    h, w = mask.shape
+    interior = np.zeros_like(mask, dtype=bool)
+    if h < 3 or w < 3:
+        return interior
+    interior[1:-1, 1:-1] = (
+        mask[1:-1, 1:-1]
+        & mask[:-2, 1:-1]
+        & mask[2:, 1:-1]
+        & mask[1:-1, :-2]
+        & mask[1:-1, 2:]
+    )
+    return interior
+
+
+def rasterize_uv_occupancy(mesh: bpy.types.Mesh, res: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rasterize low-poly mesh UVs aligned with Blender's exact pixel-center convention.
+
+    Pixel (ix, iy) has center (u = (ix + 0.5) / res, v = 1.0 - (iy + 0.5) / res),
+    so UV vertices map to x = u * res and y = (1.0 - v) * res.
+    Shared edges use top-left tie-breaking so adjacent triangles do not double-count shared edges.
+    Returns (uv_mask, uv_interior_mask, uv_counts, edges_img).
+    """
     mesh.calc_loop_triangles()
     uv_layer = mesh.uv_layers.active
     counts = np.zeros((res, res), dtype=np.int32)
     edges_img = np.full((res, res, 3), 28, dtype=np.uint8)
     if uv_layer is None:
-        return np.zeros((res, res), dtype=bool), counts, edges_img
+        empty = np.zeros((res, res), dtype=bool)
+        return empty, empty, counts, edges_img
 
     uv_data = uv_layer.data
+    res_f = float(res)
     for tri in mesh.loop_triangles:
         u0, v0 = uv_data[tri.loops[0]].uv
         u1, v1 = uv_data[tri.loops[1]].uv
         u2, v2 = uv_data[tri.loops[2]].uv
-        # Image row 0 = top (v=1), row res-1 = bottom (v=0)
-        x0, y0 = u0 * (res - 1), (1.0 - v0) * (res - 1)
-        x1, y1 = u1 * (res - 1), (1.0 - v1) * (res - 1)
-        x2, y2 = u2 * (res - 1), (1.0 - v2) * (res - 1)
+        # Exact pixel-center mapping matching Cycles baking: u in [0, 1] -> x in [0, res]
+        x0, y0 = float(u0) * res_f, (1.0 - float(v0)) * res_f
+        x1, y1 = float(u1) * res_f, (1.0 - float(v1)) * res_f
+        x2, y2 = float(u2) * res_f, (1.0 - float(v2)) * res_f
+
+        # Ensure positive signed area (CCW in screen coords) for consistent edge tie-breaking
+        area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if abs(area2) < 1e-10:
+            continue
+        if area2 < 0.0:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+            area2 = -area2
 
         min_x = max(0, int(math.floor(min(x0, x1, x2))))
-        max_x = min(res - 1, int(math.ceil(max(x0, x1, x2))))
+        max_x = min(res - 1, int(math.floor(max(x0, x1, x2))))
         min_y = max(0, int(math.floor(min(y0, y1, y2))))
-        max_y = min(res - 1, int(math.ceil(max(y0, y1, y2))))
+        max_y = min(res - 1, int(math.floor(max(y0, y1, y2))))
         if max_x < min_x or max_y < min_y:
-            continue
-
-        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
-        if abs(denom) < 1e-10:
             continue
 
         xs = np.arange(min_x, max_x + 1, dtype=np.float32)[None, :] + 0.5
         ys = np.arange(min_y, max_y + 1, dtype=np.float32)[:, None] + 0.5
-        w0 = ((y1 - y2) * (xs - x2) + (x2 - x1) * (ys - y2)) / denom
-        w1 = ((y2 - y0) * (xs - x2) + (x0 - x2) * (ys - y2)) / denom
-        w2 = 1.0 - w0 - w1
-        inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+
+        e0 = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+        e1 = (x0 - x2) * (ys - y2) - (y0 - y2) * (xs - x2)
+        e2 = (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0)
+
+        # Top-left fill rule for exact shared-edge partitioning without overlap double-counting
+        tl0 = (y2 < y1) or (y2 == y1 and x2 < x1)
+        tl1 = (y0 < y2) or (y0 == y2 and x0 < x2)
+        tl2 = (y1 < y0) or (y1 == y0 and x1 < x0)
+
+        c0 = (e0 >= 0.0) if tl0 else (e0 > 0.0)
+        c1 = (e1 >= 0.0) if tl1 else (e1 > 0.0)
+        c2 = (e2 >= 0.0) if tl2 else (e2 > 0.0)
+        inside = c0 & c1 & c2
+
         sub = counts[min_y : max_y + 1, min_x : max_x + 1]
         sub[inside] += 1
 
-        # Draw crisp UV triangle border on layout preview
+        inv_a = 1.0 / area2
+        w0, w1, w2 = e0 * inv_a, e1 * inv_a, e2 * inv_a
         border = inside & ((w0 < 0.06) | (w1 < 0.06) | (w2 < 0.06))
         esub = edges_img[min_y : max_y + 1, min_x : max_x + 1]
         esub[inside] = np.array([58, 96, 132], dtype=np.uint8)
         esub[border] = np.array([230, 245, 255], dtype=np.uint8)
 
     mask = counts > 0
-    return mask, counts, edges_img
+    interior = erode_mask_4n(mask)
+    return mask, interior, counts, edges_img
 
 
 def dilate_uv_padding_fast(
@@ -218,6 +267,173 @@ def dilate_uv_padding_fast(
             for ch in range(c):
                 out[:, :, ch][~valid] = float(out[:, :, ch][mask].mean())
     return out
+
+
+def _count_spatial_components_from_faces(
+    verts_xyz: list[tuple[float, float, float]],
+    faces_vi: list[tuple[int, ...]],
+    eps: float,
+) -> tuple[int, int]:
+    """Return (unique_position_count, spatial_connected_components) using eps-quantized coordinates."""
+    inv_eps = 1.0 / max(eps, 1e-12)
+    bucket_to_id: dict[tuple[int, int, int], int] = {}
+    v_to_pid: list[int] = []
+    for x, y, z in verts_xyz:
+        key = (int(round(x * inv_eps)), int(round(y * inv_eps)), int(round(z * inv_eps)))
+        pid = bucket_to_id.get(key)
+        if pid is None:
+            pid = len(bucket_to_id)
+            bucket_to_id[key] = pid
+        v_to_pid.append(pid)
+
+    n_pos = len(bucket_to_id)
+    if n_pos == 0 or not faces_vi:
+        return n_pos, 0
+
+    parent = list(range(n_pos))
+    used = [False] * n_pos
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for f in faces_vi:
+        if not f:
+            continue
+        p0 = v_to_pid[f[0]]
+        used[p0] = True
+        for vi in f[1:]:
+            pi = v_to_pid[vi]
+            used[pi] = True
+            union(p0, pi)
+
+    roots = {find(i) for i, u in enumerate(used) if u}
+    return n_pos, len(roots)
+
+
+def _count_bmesh_components(bm: bmesh.types.BMesh) -> int:
+    bm.verts.ensure_lookup_table()
+    if not bm.faces:
+        return 0
+    n = len(bm.verts)
+    parent = list(range(n))
+    used = [False] * n
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for f in bm.faces:
+        vs = f.verts
+        if not vs:
+            continue
+        r0 = vs[0].index
+        used[r0] = True
+        for v in vs[1:]:
+            vi = v.index
+            used[vi] = True
+            ra, rb = find(r0), find(vi)
+            if ra != rb:
+                parent[rb] = ra
+
+    return len({find(i) for i, u in enumerate(used) if u})
+
+
+def measure_weld_impact(bm: bmesh.types.BMesh, weld_dist: float, max_dim: float) -> dict[str, Any]:
+    """Perform remove_doubles and quantify identical-coordinate dedup vs true geometric collapse."""
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    eps_dup = max(1e-6, max_dim * 1e-6)
+    verts_before = len(bm.verts)
+    faces_before = len(bm.faces)
+    nm_before = sum(1 for e in bm.edges if not e.is_manifold)
+    area_before = float(sum(f.calc_area() for f in bm.faces))
+
+    pre_coords = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in bm.verts]
+    pre_faces = [tuple(v.index for v in f.verts) for f in bm.faces]
+    unique_positions_before, spatial_components_before = _count_spatial_components_from_faces(
+        pre_coords, pre_faces, eps=eps_dup
+    )
+
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=weld_dist)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    verts_after = len(bm.verts)
+    faces_after = len(bm.faces)
+    area_after = float(sum(f.calc_area() for f in bm.faces))
+    degen_thresh = max(1e-14, (max_dim ** 2) * 1e-12)
+    degenerate_after = sum(1 for f in bm.faces if f.calc_area() <= degen_thresh)
+    spatial_components_after = _count_bmesh_components(bm)
+
+    # Measure exact nearest-vertex displacement from pre-weld coords to post-weld mesh
+    max_disp = 0.0
+    mean_disp = 0.0
+    moved_beyond_dup = 0
+    if verts_after > 0 and pre_coords:
+        kd = KDTree(verts_after)
+        for i, v in enumerate(bm.verts):
+            kd.insert(v.co, i)
+        kd.balance()
+        step = max(1, len(pre_coords) // 120000)
+        sampled = pre_coords[::step]
+        disp_sum = 0.0
+        for p in sampled:
+            _, _, dist = kd.find(Vector(p))
+            if dist > max_disp:
+                max_disp = float(dist)
+            disp_sum += float(dist)
+            if dist > eps_dup * 2.0:
+                moved_beyond_dup += 1
+        mean_disp = disp_sum / float(len(sampled))
+        if step > 1:
+            moved_beyond_dup *= step
+
+    raw_collapse_ratio = (verts_before - verts_after) / float(max(1, verts_before))
+    dup_splits_removed = max(0, verts_before - unique_positions_before)
+    distinct_pos_removed = max(0, unique_positions_before - verts_after)
+    distinct_pos_collapse_ratio = distinct_pos_removed / float(max(1, unique_positions_before))
+    faces_removed = max(0, faces_before - faces_after)
+    face_loss_ratio = faces_removed / float(max(1, faces_before))
+    area_change_ratio = abs(area_after - area_before) / float(max(1e-12, area_before))
+    fused_separate_parts = max(0, spatial_components_before - spatial_components_after)
+
+    return {
+        "weld_distance_m": round(weld_dist, 6),
+        "duplicate_eps_m": round(eps_dup, 7),
+        "verts_before": verts_before,
+        "verts_after": verts_after,
+        "collapse_ratio": round(raw_collapse_ratio, 5),
+        "unique_positions_before": unique_positions_before,
+        "duplicate_splits_removed": dup_splits_removed,
+        "distinct_positions_collapsed": distinct_pos_removed,
+        "distinct_position_collapse_ratio": round(distinct_pos_collapse_ratio, 5),
+        "faces_before": faces_before,
+        "faces_after": faces_after,
+        "faces_removed": faces_removed,
+        "face_loss_ratio": round(face_loss_ratio, 5),
+        "degenerate_faces_after": degenerate_after,
+        "surface_area_before_m2": round(area_before, 6),
+        "surface_area_after_m2": round(area_after, 6),
+        "surface_area_change_ratio": round(area_change_ratio, 5),
+        "max_vertex_displacement_m": round(max_disp, 7),
+        "mean_vertex_displacement_m": round(mean_disp, 7),
+        "vertices_moved_beyond_dup_eps": moved_beyond_dup,
+        "spatial_components_before": spatial_components_before,
+        "spatial_components_after": spatial_components_after,
+        "fused_separate_parts": fused_separate_parts,
+        "non_manifold_before": nm_before,
+    }
 
 
 def setup_cycles(scene: bpy.types.Scene, device_mode: str, samples: int, denoise: bool) -> str:
@@ -290,12 +506,10 @@ def wire_pbr(ob: bpy.types.Object, name: str, tex_paths: dict[str, Path], normal
     t_nrm = add_img(tex_paths["Normal"], "Non-Color")
     t_coat = add_img(tex_paths["CoatMask"], "Non-Color")
 
-    # Link Albedo directly to Principled BSDF Base Color so BOTH FBX and GLB direct exporters preserve it
+    # Link Albedo and Metallic directly to Principled BSDF (no intermediate Mix/SeparateColor nodes)
+    # so BOTH FBX and GLB exporters preserve full texture links on direct re-import.
     nt.links.new(t_alb.outputs["Color"], bsdf.inputs["Base Color"])
-
-    sep_ms = nt.nodes.new("ShaderNodeSeparateColor")
-    nt.links.new(t_ms.outputs["Color"], sep_ms.inputs["Color"])
-    nt.links.new(sep_ms.outputs["Red"], bsdf.inputs["Metallic"])
+    nt.links.new(t_ms.outputs["Color"], bsdf.inputs["Metallic"])
     nt.links.new(t_rgh.outputs["Color"], bsdf.inputs["Roughness"])
 
     nmap = nt.nodes.new("ShaderNodeNormalMap")
@@ -416,7 +630,73 @@ def render_4view_sheet(
     return paths[3]
 
 
+def _find_upstream_tex_images(socket: bpy.types.NodeSocket, visited: set[int] | None = None) -> list[bpy.types.Node]:
+    """Walk upstream shader graph links to find connected TEX_IMAGE nodes feeding a socket."""
+    if visited is None:
+        visited = set()
+    found: list[bpy.types.Node] = []
+    if not socket.is_linked:
+        return found
+    for link in socket.links:
+        node = link.from_node
+        nid = id(node)
+        if nid in visited:
+            continue
+        visited.add(nid)
+        if node.type == "TEX_IMAGE":
+            found.append(node)
+        else:
+            for inp in node.inputs:
+                found.extend(_find_upstream_tex_images(inp, visited))
+    return found
+
+
+def _inspect_bsdf_socket(bsdf: bpy.types.Node, sock_name: str) -> dict[str, Any]:
+    if sock_name not in bsdf.inputs:
+        return {"present": False, "linked": False}
+    sock = bsdf.inputs[sock_name]
+    def_val: Any = None
+    if hasattr(sock, "default_value"):
+        dv = sock.default_value
+        if isinstance(dv, (int, float)):
+            def_val = round(float(dv), 5)
+        elif hasattr(dv, "__len__"):
+            def_val = [round(float(x), 5) for x in dv]
+
+    info: dict[str, Any] = {
+        "present": True,
+        "linked": bool(sock.is_linked),
+        "source_node_type": sock.links[0].from_node.type if sock.is_linked else None,
+        "default_value": def_val,
+        "images": [],
+        "has_valid_image": False,
+    }
+    if sock.is_linked:
+        tex_nodes = _find_upstream_tex_images(sock)
+        for tn in tex_nodes:
+            im = tn.image
+            if im is None:
+                info["images"].append({"name": None, "path": None, "packed": False, "exists": False})
+                continue
+            packed = bool(im.packed_file is not None)
+            abs_p = str(Path(bpy.path.abspath(im.filepath))) if im.filepath else None
+            exists = packed or bool(abs_p and Path(abs_p).exists()) or (im.size[0] > 0 and im.size[1] > 0)
+            info["images"].append(
+                {
+                    "name": im.name,
+                    "path": abs_p,
+                    "packed": packed,
+                    "exists": exists,
+                    "size": [int(im.size[0]), int(im.size[1])],
+                }
+            )
+            if exists:
+                info["has_valid_image"] = True
+    return info
+
+
 def inspect_imported_scene() -> tuple[list[bpy.types.Object], dict[str, Any], Vector, Vector]:
+    """Inspect directly re-imported scene BEFORE any material reconstruction."""
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     if not meshes:
         raise RuntimeError("No MESH object found after re-import")
@@ -425,6 +705,7 @@ def inspect_imported_scene() -> tuple[list[bpy.types.Object], dict[str, Any], Ve
     total_tris = 0
     total_verts = 0
     mat_names: list[str] = []
+    material_channels: dict[str, dict[str, Any]] = {}
     tex_node_count = 0
     linked_img_count = 0
     missing_img_paths: list[str] = []
@@ -448,6 +729,14 @@ def inspect_imported_scene() -> tuple[list[bpy.types.Object], dict[str, Any], Ve
                 continue
             mat_names.append(mat.name)
             if mat.node_tree is not None:
+                bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                if bsdf is not None:
+                    material_channels[mat.name] = {
+                        "Base Color": _inspect_bsdf_socket(bsdf, "Base Color"),
+                        "Metallic": _inspect_bsdf_socket(bsdf, "Metallic"),
+                        "Roughness": _inspect_bsdf_socket(bsdf, "Roughness"),
+                        "Normal": _inspect_bsdf_socket(bsdf, "Normal"),
+                    }
                 for n in mat.node_tree.nodes:
                     if n.type == "TEX_IMAGE":
                         tex_node_count += 1
@@ -470,6 +759,7 @@ def inspect_imported_scene() -> tuple[list[bpy.types.Object], dict[str, Any], Ve
         "triangles": total_tris,
         "uv_layers": uv_layers,
         "materials": mat_names,
+        "material_channels": material_channels,
         "texture_nodes": tex_node_count,
         "linked_images": linked_img_count,
         "missing_image_paths": missing_img_paths,
@@ -616,19 +906,17 @@ def main() -> int:
     high_ob.data.transform(Matrix.Translation(shift))
     high_ob.matrix_world = Matrix.Identity(4)
 
-    # Weld Tripo UV seam splits + bounded pinhole fill + collapse detection
+    # Geometry-preserving weld measurement (before hole fill & decimate)
     max_dim = max((bmax - bmin).x, (bmax - bmin).y, (bmax - bmin).z, 1e-4)
     bm = bmesh.new()
     bm.from_mesh(high_ob.data)
-    verts_before_weld = len(bm.verts)
-    nm_before = sum(1 for e in bm.edges if not e.is_manifold)
     weld_dist = max_dim * args.weld_dist_ratio
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=weld_dist)
-    verts_after_weld = len(bm.verts)
-    weld_collapse_ratio = (verts_before_weld - verts_after_weld) / max(1, verts_before_weld)
+    weld_metrics = measure_weld_impact(bm, weld_dist=weld_dist, max_dim=max_dim)
     pinholes_filled = fill_bounded_pinholes(bm, args.fill_holes_max_sides, max_dim * 0.03)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     nm_after = sum(1 for e in bm.edges if not e.is_manifold)
+    weld_metrics["non_manifold_after"] = nm_after
+    weld_metrics["pinholes_filled"] = pinholes_filled
     bm.to_mesh(high_ob.data)
     bm.free()
     high_ob.data.validate(verbose=False)
@@ -667,9 +955,11 @@ def main() -> int:
     bpy.ops.object.mode_set(mode="OBJECT")
     low_ob.data.validate(verbose=False)
 
-    # Exact UV occupancy & overlap mask from actual low-poly UV triangles (NOT alpha!)
-    uv_mask, uv_counts, uv_layout_rgb = rasterize_uv_occupancy(low_ob.data, args.tex_res)
+    # Exact pixel-center UV occupancy, strict interior mask, & overlap count
+    uv_mask, uv_interior_mask, uv_counts, uv_layout_rgb = rasterize_uv_occupancy(low_ob.data, args.tex_res)
+    uv_boundary_mask = uv_mask & (~uv_interior_mask)
     uv_occupied_px = int(uv_mask.sum())
+    uv_interior_px = int(uv_interior_mask.sum())
     uv_overlap_px = int((uv_counts > 1).sum())
     uv_coverage_ratio = uv_occupied_px / float(args.tex_res * args.tex_res)
     uv_overlap_ratio = uv_overlap_px / float(max(1, uv_occupied_px))
@@ -690,9 +980,11 @@ def main() -> int:
     low_ob.data.materials.clear()
     low_ob.data.materials.append(bake_mat)
 
-    def run_bake(img_name: str, bake_type: str, cs: str = "Non-Color") -> np.ndarray:
+    def run_bake(img_name: str, bake_type: str, cs: str = "Non-Color", clear_zero: bool = False) -> np.ndarray:
         im = bpy.data.images.new(img_name, width=args.tex_res, height=args.tex_res, alpha=True, float_buffer=True)
         im.colorspace_settings.name = cs
+        if clear_zero:
+            im.pixels.foreach_set(np.zeros(args.tex_res * args.tex_res * 4, dtype=np.float32))
         tex_node.image = im
         nt_l.nodes.active = tex_node
         bpy.ops.object.select_all(action="DESELECT")
@@ -736,6 +1028,38 @@ def main() -> int:
                     nt.links.new(orig_sock, surf_in)
                 nt.nodes.remove(emit)
 
+    def bake_constant_hit_mask() -> np.ndarray:
+        """Alpha-independent hit mask: emit pure 1.0 from high-poly onto zero background with identical ray settings."""
+        saved_mats = list(high_ob.data.materials)
+        saved_poly_mats = [p.material_index for p in high_ob.data.polygons]
+        hit_mat = bpy.data.materials.new("M_QA_HitMask")
+        nt = hit_mat.node_tree
+        nt.nodes.clear()
+        hout = nt.nodes.new("ShaderNodeOutputMaterial")
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        emit.inputs["Strength"].default_value = 1.0
+        nt.links.new(emit.outputs["Emission"], hout.inputs["Surface"])
+        prev_samples = scene.cycles.samples
+        try:
+            high_ob.data.materials.clear()
+            high_ob.data.materials.append(hit_mat)
+            for p in high_ob.data.polygons:
+                p.material_index = 0
+            scene.cycles.samples = 1
+            hit_arr = run_bake("Bake_HitMask", "EMIT", cs="Non-Color", clear_zero=True)
+            return hit_arr[:, :, 0] > 0.5
+        finally:
+            scene.cycles.samples = prev_samples
+            high_ob.data.materials.clear()
+            for m in saved_mats:
+                high_ob.data.materials.append(m)
+            for p, mi in zip(high_ob.data.polygons, saved_poly_mats):
+                p.material_index = mi
+            bpy.data.materials.remove(hit_mat)
+
+    # Bake hit-mask FIRST (restores original high-poly materials cleanly), then PBR maps
+    bake_hit_mask = bake_constant_hit_mask()
     alb_lin = bake_bsdf_input_all_mats("Base Color", True)
     met_raw = bake_bsdf_input_all_mats("Metallic", False)
     rgh_raw = bake_bsdf_input_all_mats("Roughness", False)
@@ -749,19 +1073,39 @@ def main() -> int:
     scene.cycles.samples = max(args.bake_samples, 24)
     ao_raw = run_bake("Bake_AO", "AO")
 
-    # Bake ray-hit & error detection against exact UV occupancy mask
-    bake_hit_mask = (alb_lin[:, :, 3] > 0.5) & (nrm_raw[:, :, 3] > 0.5)
+    # Separate pre-padding diagnostics: interior misses vs 1-px UV boundary differences vs UV outside gutter
     valid_bake_mask = uv_mask & bake_hit_mask
-    missed_mask = uv_mask & (~bake_hit_mask)
-    bake_miss_px = int(missed_mask.sum())
-    bake_miss_ratio = bake_miss_px / float(max(1, uv_occupied_px))
+    interior_miss_mask = uv_interior_mask & (~bake_hit_mask)
+    boundary_diff_mask = (uv_boundary_mask & (~bake_hit_mask)) | ((~uv_mask) & bake_hit_mask)
+    outside_gutter_mask = (~uv_mask) & (~bake_hit_mask)
+
+    bake_miss_px = int(interior_miss_mask.sum())
+    bake_miss_ratio = bake_miss_px / float(max(1, uv_interior_px if uv_interior_px > 0 else uv_occupied_px))
+    uv_boundary_diff_px = int(boundary_diff_mask.sum())
+    uv_boundary_diff_ratio = uv_boundary_diff_px / float(max(1, uv_occupied_px))
+    uv_outside_px = int(outside_gutter_mask.sum())
+    raw_black_in_uv_px = int((uv_mask & (alb_lin[:, :, :3].max(axis=2) <= 1e-4)).sum())
+
+    # Capture expected baked material channel statistics for honest direct FBX/GLB verification
+    stat_mask = valid_bake_mask if valid_bake_mask.any() else (bake_hit_mask if bake_hit_mask.any() else uv_mask)
+    met_vals = np.clip(met_raw[:, :, 0][stat_mask], 0.0, 1.0) if stat_mask.any() else np.zeros(1, dtype=np.float32)
+    rgh_vals = np.clip(rgh_raw[:, :, 0][stat_mask], 0.0, 1.0) if stat_mask.any() else np.full(1, 0.5, dtype=np.float32)
+    expected_material_stats = {
+        "metallic_mean": round(float(met_vals.mean()), 5),
+        "metallic_max": round(float(met_vals.max()), 5),
+        "metallic_std": round(float(met_vals.std()), 5),
+        "metallic_is_nonzero": bool(float(met_vals.max()) > 0.02),
+        "metallic_is_spatially_varying": bool(float(met_vals.std()) > 0.02),
+        "roughness_mean": round(float(rgh_vals.mean()), 5),
+        "has_normal_map": True,
+    }
 
     def lin_to_srgb(x: np.ndarray) -> np.ndarray:
         x = np.clip(x, 0.0, 1.0)
         return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
 
-    # Pad from valid hit pixels inside true UV mask (heals tiny ray-miss pinholes cleanly too)
-    pad_seed = valid_bake_mask if valid_bake_mask.any() else uv_mask
+    # Pad strictly from true Cycles hit pixels so unhit boundary/gutter pixels never bleed black
+    pad_seed = bake_hit_mask if bake_hit_mask.any() else uv_mask
     alb_pad = dilate_uv_padding_fast(lin_to_srgb(alb_lin[:, :, :3]), pad_seed, args.padding_passes)
     met_pad = dilate_uv_padding_fast(np.clip(met_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes)
     rgh_pad = dilate_uv_padding_fast(np.clip(rgh_raw[:, :, :3], 0.0, 1.0), pad_seed, args.padding_passes)
@@ -804,9 +1148,11 @@ def main() -> int:
     overlap_vis[uv_counts > 1] = np.array([235, 50, 50], dtype=np.uint8)
     write_png(preview_dir / "uv_overlap.png", overlap_vis)
 
+    # bake_error_map.png: dark=gutter, green=valid UV hit, yellow=1-px UV boundary diff, red=true interior ray miss
     bake_err_vis = np.full((args.tex_res, args.tex_res, 3), 24, dtype=np.uint8)
     bake_err_vis[valid_bake_mask] = np.array([52, 168, 92], dtype=np.uint8)
-    bake_err_vis[missed_mask] = np.array([245, 48, 48], dtype=np.uint8)
+    bake_err_vis[boundary_diff_mask] = np.array([235, 195, 45], dtype=np.uint8)
+    bake_err_vis[interior_miss_mask] = np.array([245, 48, 48], dtype=np.uint8)
     write_png(preview_dir / "bake_error_map.png", bake_err_vis)
     write_png(preview_dir / "normal_visualization.png", to_u8(nrm_pad))
 
@@ -869,6 +1215,7 @@ def main() -> int:
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
     warnings: list[str] = []
+    manual_reconnect_hints: list[dict[str, Any]] = []
 
     def record_check(name: str, passed: bool, detail: str, severity: str = "FAIL") -> None:
         checks.append({"name": name, "passed": passed, "severity": severity, "detail": detail})
@@ -877,6 +1224,115 @@ def main() -> int:
                 failures.append(f"{name}: {detail}")
             else:
                 warnings.append(f"{name}: {detail}")
+
+    def audit_direct_material_channels(fmt_label: str, direct_info: dict[str, Any]) -> None:
+        ch_map = direct_info.get("material_channels") or {}
+        if not ch_map:
+            record_check(f"{fmt_label}_base_color_preserved", False, "No Principled BSDF material found on direct import", severity="FAIL")
+            return
+        first_mat = next(iter(ch_map.values()))
+
+        # Base Color (required)
+        bc = first_mat.get("Base Color", {})
+        bc_ok = bool(bc.get("linked") and bc.get("has_valid_image"))
+        record_check(
+            f"{fmt_label}_base_color_preserved",
+            bc_ok,
+            f"linked={bc.get('linked')}, valid_image={bc.get('has_valid_image')}, default={bc.get('default_value')}",
+            severity="FAIL",
+        )
+        if not bc_ok:
+            manual_reconnect_hints.append(
+                {
+                    "format": fmt_label,
+                    "channel": "Base Color",
+                    "external_png": tex_paths["Albedo"].name,
+                    "source_channels": "RGB (sRGB)",
+                    "action": "Connect T_<Name>_Albedo.png (sRGB) -> Principled BSDF Base Color",
+                }
+            )
+
+        # Metallic (do not false-warn when expected metallic is 0.0; detect lost or flattened non-zero metallic)
+        met = first_mat.get("Metallic", {})
+        if expected_material_stats["metallic_is_nonzero"]:
+            met_linked_ok = bool(met.get("linked") and met.get("has_valid_image"))
+            met_const = met.get("default_value")
+            const_match = (
+                (not expected_material_stats["metallic_is_spatially_varying"])
+                and isinstance(met_const, (int, float))
+                and abs(float(met_const) - expected_material_stats["metallic_mean"]) <= 0.08
+            )
+            met_ok = met_linked_ok or const_match
+            record_check(
+                f"{fmt_label}_metallic_preserved",
+                met_ok,
+                (
+                    f"expected_mean={expected_material_stats['metallic_mean']:.3f} "
+                    f"(varying={expected_material_stats['metallic_is_spatially_varying']}); "
+                    f"imported linked={met.get('linked')}, valid_image={met.get('has_valid_image')}, default={met_const}"
+                ),
+                severity="WARN",
+            )
+            if not met_ok:
+                manual_reconnect_hints.append(
+                    {
+                        "format": fmt_label,
+                        "channel": "Metallic",
+                        "external_png": tex_paths["MetallicSmoothness"].name,
+                        "source_channels": "RGB / R (Non-Color; Alpha = Smoothness)",
+                        "action": (
+                            f"Load {tex_paths['MetallicSmoothness'].name} as Non-Color and link Color/R -> Metallic "
+                            "(for Unity Standard/URP assign directly to MetallicGlossMap)"
+                        ),
+                    }
+                )
+        else:
+            record_check(
+                f"{fmt_label}_metallic_preserved",
+                True,
+                f"dielectric material (expected_max={expected_material_stats['metallic_max']:.3f}); imported default={met.get('default_value')}",
+                severity="WARN",
+            )
+
+        # Roughness
+        rgh = first_mat.get("Roughness", {})
+        rgh_ok = bool(rgh.get("linked") and rgh.get("has_valid_image"))
+        record_check(
+            f"{fmt_label}_roughness_preserved",
+            rgh_ok,
+            f"linked={rgh.get('linked')}, valid_image={rgh.get('has_valid_image')}, default={rgh.get('default_value')}",
+            severity="WARN",
+        )
+        if not rgh_ok:
+            manual_reconnect_hints.append(
+                {
+                    "format": fmt_label,
+                    "channel": "Roughness",
+                    "external_png": tex_paths["Roughness"].name,
+                    "source_channels": "RGB / R (Non-Color)",
+                    "action": f"Load {tex_paths['Roughness'].name} as Non-Color and link Color -> Roughness",
+                }
+            )
+
+        # Normal
+        nrm = first_mat.get("Normal", {})
+        nrm_ok = bool(nrm.get("linked") and nrm.get("has_valid_image"))
+        record_check(
+            f"{fmt_label}_normal_preserved",
+            nrm_ok,
+            f"linked={nrm.get('linked')}, valid_image={nrm.get('has_valid_image')}",
+            severity="WARN",
+        )
+        if not nrm_ok:
+            manual_reconnect_hints.append(
+                {
+                    "format": fmt_label,
+                    "channel": "Normal",
+                    "external_png": tex_paths["Normal"].name,
+                    "source_channels": f"RGB Tangent-Space ({args.normal_format}, Non-Color)",
+                    "action": f"Load {tex_paths['Normal'].name} as Non-Color -> Normal Map -> BSDF Normal",
+                }
+            )
 
     fbx_scale_ok = all(all(abs(v - 1.0) <= 0.01 for v in sc) for sc in fbx_direct_info["scales"])
     record_check("fbx_unit_scale", fbx_scale_ok, f"scales={fbx_direct_info['scales']}")
@@ -895,17 +1351,53 @@ def main() -> int:
         "fbx_no_missing_textures",
         len(fbx_direct_info["missing_image_paths"]) == 0,
         f"missing={fbx_direct_info['missing_image_paths']}",
-        severity="WARN",
+        severity="FAIL",
+    )
+
+    # Per-channel direct material audits (FBX and GLB audited independently; never offset by reconstruction)
+    audit_direct_material_channels("fbx", fbx_direct_info)
+    audit_direct_material_channels("glb", glb_direct_info)
+
+    # Geometry-preserving weld check: distinguishes identical-coordinate dedup from destructive collapse
+    weld_overcollapsed = (
+        weld_metrics["distinct_position_collapse_ratio"] > args.max_weld_collapse_ratio
+        or weld_metrics["face_loss_ratio"] > 0.02
+        or weld_metrics["surface_area_change_ratio"] > 0.05
+        or (
+            weld_metrics["fused_separate_parts"] > 0
+            and (
+                weld_metrics["face_loss_ratio"] > 0.005
+                or weld_metrics["surface_area_change_ratio"] > 0.01
+                or weld_metrics["distinct_position_collapse_ratio"] > 0.05
+                or (
+                    weld_metrics["spatial_components_before"] <= 64
+                    and weld_metrics["max_vertex_displacement_m"] > weld_metrics["duplicate_eps_m"] * 2.0
+                )
+            )
+        )
     )
     record_check(
         "weld_not_overcollapsed",
-        weld_collapse_ratio <= args.max_weld_collapse_ratio,
-        f"collapse_ratio={weld_collapse_ratio:.3f} (verts {verts_before_weld}->{verts_after_weld})",
+        not weld_overcollapsed,
+        (
+            f"distinct_pos_collapse={weld_metrics['distinct_position_collapse_ratio']:.4f} "
+            f"(unique {weld_metrics['unique_positions_before']}->{weld_metrics['verts_after']}, "
+            f"raw_verts {weld_metrics['verts_before']}->{weld_metrics['verts_after']} dedup={weld_metrics['duplicate_splits_removed']}), "
+            f"face_loss={weld_metrics['face_loss_ratio']:.4f} ({weld_metrics['faces_before']}->{weld_metrics['faces_after']}), "
+            f"area_delta={weld_metrics['surface_area_change_ratio']:.4f}, "
+            f"max_disp={weld_metrics['max_vertex_displacement_m']:.6f}m, "
+            f"fused_parts={weld_metrics['fused_separate_parts']}"
+        ),
     )
+
     record_check(
         "bake_ray_coverage",
         bake_miss_ratio <= args.max_bake_miss_ratio,
-        f"missed_ratio={bake_miss_ratio:.4f} ({bake_miss_px}/{uv_occupied_px} px)",
+        (
+            f"interior_miss_ratio={bake_miss_ratio:.5f} ({bake_miss_px}/{uv_interior_px} interior px), "
+            f"boundary_diff={uv_boundary_diff_px} px ({uv_boundary_diff_ratio:.5f}), "
+            f"outside_gutter={uv_outside_px} px"
+        ),
     )
     record_check(
         "uv_overlap_budget",
@@ -931,25 +1423,26 @@ def main() -> int:
             "high_poly_triangles": high_tris,
             "decimated": decimated,
         },
-        "weld_and_repair": {
-            "weld_distance_m": round(weld_dist, 6),
-            "verts_before": verts_before_weld,
-            "verts_after": verts_after_weld,
-            "collapse_ratio": round(weld_collapse_ratio, 5),
-            "non_manifold_before": nm_before,
-            "non_manifold_after": nm_after,
-            "pinholes_filled": pinholes_filled,
-        },
+        "expected_material_channels": expected_material_stats,
+        "weld_and_repair": weld_metrics,
         "uv_and_bake": {
             "texture_resolution": args.tex_res,
+            "uv_occupied_pixels": uv_occupied_px,
+            "uv_interior_pixels": uv_interior_px,
             "uv_coverage_ratio": round(uv_coverage_ratio, 5),
             "uv_overlap_ratio": round(uv_overlap_ratio, 5),
             "bake_miss_ratio": round(bake_miss_ratio, 5),
             "bake_miss_pixels": bake_miss_px,
+            "uv_boundary_diff_pixels": uv_boundary_diff_px,
+            "uv_boundary_diff_ratio": round(uv_boundary_diff_ratio, 5),
+            "uv_outside_pixels": uv_outside_px,
+            "raw_black_albedo_in_uv_before_pad": raw_black_in_uv_px,
+            "hit_mask_method": "emission_1.0_on_zero_background",
             "padding_passes": args.padding_passes,
         },
         "fbx_direct_reimport": fbx_direct_info,
         "glb_direct_reimport": glb_direct_info,
+        "manual_reconnect_hints": manual_reconnect_hints,
         "outputs": {
             "static_fbx": str(static_fbx),
             "glb": str(glb_out),

@@ -1,9 +1,8 @@
 """Pluggable multi-vendor vision critic adapter (Gemini / OpenAI / Anthropic).
 
 Allows comparing homogeneous (3x same model) vs heterogeneous (Gemini + GPT + Claude)
-blind QA panels using a single normalized schema. Uses user-supplied environment
-variables (GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY) when live calls
-are requested, and supports deterministic mock/dry-run panels for offline testing.
+blind QA panels using a single normalized schema. Configured agent_id / vendor / model
+fields are always enforced so model output can never spoof another agent's ID.
 """
 
 from __future__ import annotations
@@ -62,6 +61,15 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return {"verdict": verdict, "reason": s[:240]}
 
 
+def _finalize_vote(cfg: CriticBackendConfig, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Never allow model output to overwrite configured agent_id, vendor, or model."""
+    out = dict(parsed) if isinstance(parsed, dict) else {"verdict": None, "reason": "Non-dict critic payload"}
+    out["agent"] = cfg.agent_id
+    out["vendor"] = cfg.vendor
+    out["model"] = cfg.model
+    return out
+
+
 def invoke_critic_backend(
     cfg: CriticBackendConfig,
     image_paths: list[Path],
@@ -71,7 +79,7 @@ def invoke_critic_backend(
 ) -> dict[str, Any]:
     if cfg.vendor == "mock":
         res = cfg.mock_fn(image_paths, prompt) if cfg.mock_fn else {"verdict": "PASS", "reason": "mock ok"}
-        return {"agent": cfg.agent_id, "vendor": "mock", "model": cfg.model, **res}
+        return _finalize_vote(cfg, res)
 
     env_name = cfg.api_key_env or {
         "gemini": "GEMINI_API_KEY",
@@ -91,8 +99,7 @@ def invoke_critic_backend(
         r = requests.post(url, params={"key": api_key}, json={"contents": [{"parts": parts}]}, timeout=timeout)
         r.raise_for_status()
         txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = _extract_json_block(txt)
-        return {"agent": cfg.agent_id, "vendor": "gemini", "model": cfg.model, **parsed}
+        return _finalize_vote(cfg, _extract_json_block(txt))
 
     if cfg.vendor == "openai":
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -107,8 +114,7 @@ def invoke_critic_backend(
         )
         r.raise_for_status()
         txt = r.json()["choices"][0]["message"]["content"]
-        parsed = _extract_json_block(txt)
-        return {"agent": cfg.agent_id, "vendor": "openai", "model": cfg.model, **parsed}
+        return _finalize_vote(cfg, _extract_json_block(txt))
 
     if cfg.vendor == "anthropic":
         content = []
@@ -124,8 +130,7 @@ def invoke_critic_backend(
         )
         r.raise_for_status()
         txt = r.json()["content"][0]["text"]
-        parsed = _extract_json_block(txt)
-        return {"agent": cfg.agent_id, "vendor": "anthropic", "model": cfg.model, **parsed}
+        return _finalize_vote(cfg, _extract_json_block(txt))
 
     raise ValueError(f"Unsupported critic vendor: {cfg.vendor}")
 
@@ -135,6 +140,7 @@ def run_multi_model_panel(
     image_paths: list[Path],
     prompt: str = DEFAULT_BLIND_PROMPT,
 ) -> dict[str, Any]:
+    expected_agents = [cfg.agent_id for cfg in backends]
     votes = [invoke_critic_backend(cfg, image_paths, prompt=prompt) for cfg in backends]
-    consensus = evaluate_cross_model_panel(votes)
+    consensus = evaluate_cross_model_panel(votes, expected_agents=expected_agents)
     return {"votes": votes, "consensus": consensus}

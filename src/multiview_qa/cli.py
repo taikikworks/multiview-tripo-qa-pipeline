@@ -19,7 +19,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from multiview_qa.config import REPO_ROOT, list_presets
+from multiview_qa.benchmarks.synthetic_fault_benchmark import run_synthetic_fault_benchmark
+from multiview_qa.config import list_presets
 from multiview_qa.part_split import list_part_split_manifests, plan_part_split
 from multiview_qa.providers import list_providers
 from multiview_qa.qa.compare import compare_meshes
@@ -46,12 +47,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     )
     _write_json(args.json_out, res)
     if args.html_out:
-        glb_rel = Path(args.model).name if Path(args.model).suffix.lower() == ".glb" else None
+        model_p = Path(args.model)
+        glb_file = model_p if model_p.suffix.lower() == ".glb" else None
         generate_html_report(
             Path(args.html_out),
-            asset_name=Path(args.model).stem,
+            asset_name=model_p.stem,
             mesh_report=res,
-            glb_relative_path=glb_rel,
+            glb_file_path=glb_file,
         )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     if res["verdict"] == "FAIL" and not args.no_fail:
@@ -109,6 +111,14 @@ def cmd_report(args: argparse.Namespace) -> int:
         for img in sorted(pdir.glob("*.png")) + sorted(pdir.glob("*.jpg")):
             previews[img.stem] = img
 
+    glb_file = None
+    glb_rel = args.glb_path
+    if args.glb_path:
+        cand_glb = Path(args.glb_path)
+        if cand_glb.is_file():
+            glb_file = cand_glb
+            glb_rel = None
+
     out = generate_html_report(
         Path(args.out),
         asset_name=args.name,
@@ -117,16 +127,14 @@ def cmd_report(args: argparse.Namespace) -> int:
         reimport_report=_load(args.reimport_qa),
         gate_session=_load(args.gate_state),
         preview_images=previews or None,
-        glb_relative_path=args.glb_path,
+        glb_relative_path=glb_rel,
+        glb_file_path=glb_file,
     )
     print(f"HTML QA report generated: {out}")
     return 0
 
 
 def cmd_benchmark_synthetic(args: argparse.Namespace) -> int:
-    sys.path.insert(0, str(REPO_ROOT / "benchmarks"))
-    from synthetic_fault_benchmark import run_synthetic_fault_benchmark
-
     res = run_synthetic_fault_benchmark()
     _write_json(args.json_out, res)
     print(json.dumps(res, indent=2, ensure_ascii=False))

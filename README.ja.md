@@ -16,35 +16,52 @@
 2. **定量マルチビュー QA & 合議ゲートのコード化 (`multiview_qa` + `qa_gate`):** 解像度・白背景率・見切れ・高さ/接地ズレ・左右非対称オプトアウト対応の Mirror IoU・重複画像・浮遊パーツを再現可能に数値化。3/3・3+1 合議、ブラインド匿名化、予算上限、`PASS` と `HUMAN_APPROVED` の厳密分離をコードで強制します。
 3. **二重課金防止＆復旧対応の Tripo3D Runner:** `01_front.png` / `front.png` 両対応、課金前の出力先書込チェック＆画像検証、受付直後のタスク ID 保存と `--resume` / `--task-id` 復旧、タイムアウト時の安易な再送信防止、クレジット上限（`--max-credits`）を備えています。
 4. **ごまかしのない Blender 5.2+ 直接再インポート QA:** マテリアル再構築前の **FBX 直接インポート** と **GLB 直接インポート** を空シーンで個別に検査・撮影し、外部 PBR 再構築と 3 枚並べて比較（`Preview/material_comparison.png`）。実 UV 三角形ラスタライズによる正確なパディング・UV 重複・ベイク漏れ検出と `Preview/reimport_qa_report.json` の合否終了コード出力に対応します。
-5. **課金前の失敗リスク判定 & 正直な限界事例:** ノート PC のような薄板ヒンジ構造を課金前に `EXTREME` リスクとして警告。**7 カテゴリ・7 アセットの実証ベンチマーク**と実測 **Condition A〜E アブレーション実験**（`F1: 0.000 → 0.667 → 0.875 → 1.000`、クリーン合格あたり消費クレジット **-40%**）を公開しています。
+5. **課金前の失敗リスク判定 & 正直な限界事例:** ノート PC のような薄板ヒンジ構造を課金前に `EXTREME` リスクとして警告。**7 カテゴリの作例公開**、4 題材・14 工程記録を用いた **条件 A〜E 比較分析**、および API 不要の **合成欠陥テスト**（`F1 = 1.000`）を分けて公開しています。
 
 ---
 
 ## 10 秒クイックスタート（API キー・Blender 不要！）
 
-同梱のオフラインサンプルで、今すぐ定量 QA と HTML レポートを体験できます：
+### パターン A: `pip` 導入後、手元の `.glb` / `.obj` をすぐ検査する
+
+通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install -e .
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.1"
 
-# 1. サンプル GLB を Unity 基準で検査し、HTML ダッシュボードを出力
-multiview-qa inspect examples/sample_asset.glb --preset unity --html-out out/demo_report.html
+# 1. 同梱の 16 プリセット・2 分割定義を確認
+multiview-qa presets
 
-# 2. マルチビュー正射影画像の定量 QA を実行
-multiview-qa check-views examples/sample_views --preset humanoid
+# 2. 手元の GLB を Unity 基準で検査し、HTML レポートを出力
+multiview-qa inspect path/to/your_model.glb --preset unity --html-out out/report.html
 
-# 3. 課金前に題材の Image-to-3D 失敗リスクを事前判定
+# 3. 課金前に失敗リスクとパーツ分割案を判定
 multiview-qa risk "fictional 14-inch laptop"
+multiview-qa plan-parts "fictional 14-inch laptop"
 
-# 4. API 不要の合成欠陥ベンチマーク（欠陥検出率 / 誤検出率 / F1）を実行
+# 4. API 不要の合成欠陥テスト（手続き生成 7 メッシュ・F1 = 1.000）を実行
 multiview-qa benchmark-synthetic
-
-# 5. API キー無しで Tripo3D Runner の入力・出力・予算チェックをドライラン
-python scripts/tripo_multiview_runner.py \
-  --dry-run --input-dir examples/sample_views --out-glb out/demo.glb --strict-views
 ```
 
-*（`pip install -e .` なしでも `python scripts/mesh_qa.py ...` や `python scripts/multiview_qa.py ...` を直接実行できます）*
+### パターン B: リポジトリを取得して同梱 `examples/` で試す
+
+```bash
+git clone https://github.com/taikikworks/multiview-tripo-qa-pipeline.git
+cd multiview-tripo-qa-pipeline
+pip install -e .
+
+# 1. 同梱サンプル GLB を検査し、HTML レポートを出力（../examples/sample_asset.glb を相対参照）
+multiview-qa inspect examples/sample_asset.glb --preset unity --html-out out/demo_report.html
+
+# 2. 同梱マルチビュー画像の定量 QA を実行
+multiview-qa check-views examples/sample_views --preset humanoid
+
+# 3. API キー無しで Tripo3D Runner の入力・出力・予算チェックをドライラン
+python scripts/tripo_multiview_runner.py \
+  --dry-run --input-dir examples/sample_views --out-glb out/demo.glb --strict-views --max-credits 60
+```
+
+*（`out/demo_report.html` 内のスコア・チェック一覧・埋め込み画像・JSON は HTML 単体でオフライン閲覧できます。対話 3D ビューアを表示する場合はリポジトリ直下で `python -m http.server` を起動し `http://localhost:8000/out/demo_report.html` を開いてください）*
 
 ---
 
@@ -154,19 +171,25 @@ flowchart TD
 
 ---
 
-## 7 アセット実証ベンチマーク & Condition A〜E 比較実験
+## ベンチマークと検証範囲の整理
 
-詳細な分析レポートと生データ: [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) · [benchmarks/empirical_ablation_v05.json](benchmarks/empirical_ablation_v05.json)
+本リポジトリでは、対象と計算条件を混同しないよう以下の 3 つを明確に分けて公開しています：
 
-### Condition A〜E 比較実験（実測 14 ゲート評価スナップショット）
+1. **7 カテゴリの作例紹介:** 騎士・トリケラトプス・35mm 一眼レフ・架空ノート PC・オーク木製アームチェア・ヴァイキング戦斧・赤柴の 7 題材。`v0.5.0` で新規生成した 3 題材（椅子・斧・柴犬）の Tripo3D 実支払額は **計 180 クレジット**（各 60 クレジット、いずれも Attempt 1 通過）です。
+2. **条件 A〜E 比較（4 題材・14 件の工程記録）:** 7 カテゴリの作例を公開しています。条件 A〜E の比較には、椅子・斧・柴犬・ノート PC の 4 題材から得た 14 件の工程記録を使用しました。人間の承認を含む条件 E では、欠陥あり 8 件・正常 6 件で記録上の正解と一致し、F1 は 1.000 でした。正常通過した工程 1 件あたりの集計値は、条件 A の 100 クレジット（600÷6）から条件 E の 60 クレジット（360÷6）へ 40% 低下しました。同じ題材の複数工程を含むため、完成品 1 点あたりの実請求額や未知の題材での検出率は別途検証が必要です。
+3. **合成欠陥テスト (`multiview-qa benchmark-synthetic`):** 手続き生成した 7 メッシュ（正常 2＋意図的欠陥 5）によるオフライン定量検査（API 消費 0、`F1 = 1.000`）。
 
-| 条件 | ゲート構成 | 欠陥検出率 (TPR) | 欠陥見逃し率 (FNR) | 誤棄却率 (FPR) | F1 スコア | 合格1件あたり消費クレジット |
+詳細な分析レポート・元データ・再集計手順: [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) · [benchmarks/empirical_ablation_v05.json](benchmarks/empirical_ablation_v05.json)
+
+### 条件 A〜E 比較（4 題材・14 工程記録による条件別試算）
+
+| 条件 | ゲート構成 | 欠陥検出率 (TPR) | 欠陥見逃し率 (FNR) | 誤棄却率 (FPR) | F1 | 正常通過工程 1 件あたり試算値 |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: |
-| **A** | QA なし（そのまま Tripo3D・書き出しへ投入） | `0.0%` | `100.0%` | `0.0%` | `0.000` | `100.0` |
-| **B** | 1 エージェント QA *(Agent B 単体)* | `50.0%` | `50.0%` | `0.0%` | `0.667` | `90.0` |
-| **C** | 3 エージェント全員一致ブラインド (`3/3 OK`) | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
-| **D** | 定量 QA (`multiview_qa`) + 3 エージェント | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
-| **E** | **フル構成** *(定量 + 3体 + 3+1照合 + FBX/GLB直接QA & Texture QA + `HUMAN_APPROVED`)* | **`100.0%`** | **`0.0%`** | **`0.0%`** | **`1.000`** | **`60.0`** |
+| **A** | QA なし *(条件別試算)* | `0.0%` (0/8) | `100.0%` (8/8) | `0.0%` (0/6) | `0.000` | `100.0` (`600÷6`) |
+| **B** | 1 エージェント QA *(Agent B 単体・試算)* | `50.0%` (4/8) | `50.0%` (4/8) | `0.0%` (0/6) | `0.667` | `90.0` (`540÷6`) |
+| **C** | 3 エージェント全員一致ブラインド *(試算)* | `87.5%` (7/8) | `12.5%` (1/8) | `16.7%` (1/6) | `0.875` | `60.0` (`300÷5`) |
+| **D** | 定量 QA + 3 エージェント *(試算)* | `87.5%` (7/8) | `12.5%` (1/8) | `16.7%` (1/6) | `0.875` | `60.0` (`300÷5`) |
+| **E** | **フル構成** *(定量 + 3体 + 3+1照合 + FBX/GLB直接QA & Texture QA + `HUMAN_APPROVED`)* | **`100.0%`** (8/8) | **`0.0%`** (0/8) | **`0.0%`** (0/6) | **`1.000`** | **`60.0`** (`360÷6`) |
 
 ### 7 カテゴリ実測結果
 

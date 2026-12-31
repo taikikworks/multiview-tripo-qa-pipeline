@@ -2,6 +2,42 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.1] - 2026-12-31
+
+### Fixed (P0 — Packaging, Billing Safety, Consensus Integrity & Budget Consistency)
+- **Wheel / sdist Packaging (`pyproject.toml`, `config.py`, `part_split.py`, `cli.py`, `providers/tripo.py`)**:
+  - Moved canonical YAML presets (`16` presets + `2` part-split manifests) into `src/multiview_qa/presets/` and declared `[tool.setuptools.package-data]` so normal `pip install` (wheel/sdist) works cleanly outside the repository tree via `importlib.resources.files()` while preserving external YAML path loading.
+  - Packaged `multiview_qa.benchmarks.synthetic_fault_benchmark` and `multiview_qa.providers.tripo_runner` inside the wheel/sdist; retained `benchmarks/synthetic_fault_benchmark.py` and `scripts/tripo_multiview_runner.py` as compatibility entry points.
+- **Ambiguous `POST /task` Double-Billing Guard (`src/multiview_qa/providers/tripo_runner.py`)**:
+  - Persists `status="submitting"` *before* sending `POST /task` and never treats corrupted state files as empty history (blocks with exit code `4`).
+  - Halts immediately (1 POST max, `status="uncertain_submit"`, no candidate fallback loop) on timeout, network error, HTTP `5xx`, unreadable/non-JSON body, or HTTP `200 code=0` missing `task_id`.
+  - Allows `--model auto` fallback *only* on allowlisted explicit `model_version`-unsupported rejections (`400`/`422`); auth/balance/`429`/unclassified errors halt immediately.
+- **Strict 3-Distinct-Agent Consensus Validation (`qa/gate.py`, `qa/consensus.py`, `qa/multi_model.py`, `scripts/qa_gate.py`)**:
+  - Shared `validate_blind_panel()` requires exact count match, non-empty unique `agent` IDs matching the fixed expected roster (`A, B, C` by default, order-independent), and valid PASS/FAIL verdicts before evaluating unanimity.
+  - Invalid/missing/duplicate/extra ballots or missing required Geometry/Reference reports return `INVALID_VOTES` (`do_not_regenerate_asset=True`, non-zero CLI exit) instead of passing or triggering paid 3D retries.
+  - Enforced configured `agent_id`/`vendor`/`model` precedence in `invoke_critic_backend()` so model JSON cannot spoof another agent's ID.
+  - **Migration note:** Callers of `evaluate_phase2_round` / `evaluate_phase3_attempt` / `scripts/qa_gate.py` must now include explicit `"agent"` keys matching the expected roster (e.g. `[{"agent":"A","verdict":"PASS"},{"agent":"B","verdict":"PASS"},{"agent":"C","verdict":"PASS"}]`); anonymous votes like `[{"verdict":"PASS"}, ...]` are now rejected as `INVALID_VOTES`.
+- **Unified Parameter-Aware Credit Estimation & Budget Enforcement (`tripo_runner.py`, `qa/gate.py`)**:
+  - Replaced flat credit lookup with `estimate_task_credits()` accounting for `model_version`, `geometry_quality`, `texture`, `texture_quality`, and `pbr` (with basis & verification date; v3.1 detailed+texture+PBR = `60`), plus fail-safe `check_credit_budget()` shared identically across `--dry-run`, production `main()`, and fallback candidates.
+  - Added `--session-budget` / `--session-spent`, preserved pre-submit `credits_before` across `--resume`, marked balance-delta spend as `balance_delta_estimated`, and guarded `GateSession` against double-counting duplicate `task_id`s.
+
+### Fixed (P1 — Blender QA Accuracy & HTML Viewer Paths)
+- **Geometry-Preserving Weld Check (`scripts/blender_postprocess_template.py`)**:
+  - Separated identical-coordinate UV/flat-shade split deduplication (`duplicate_splits_removed`) from destructive geometric collapse (`distinct_position_collapse_ratio`, `face_loss_ratio`, `surface_area_change_ratio`, `max_vertex_displacement_m`, `fused_separate_parts`) measured strictly around `remove_doubles` before hole-fill/decimation.
+- **Direct FBX/GLB Per-Channel Material Audit & Metallic Preservation (`scripts/blender_postprocess_template.py`)**:
+  - Linked `T_<Name>_MetallicSmoothness.png` directly to `Principled BSDF -> Metallic` (removing intermediate `ShaderNodeSeparateColor`) so Blender's FBX exporter preserves Metallic texture linkage on direct re-import.
+  - `inspect_imported_scene()` now inspects Base Color, Metallic, Roughness, and Normal sockets *before* reconstruction, emitting independent FBX/GLB checks and `manual_reconnect_hints` without false warnings on dielectric (`Metallic=0.0`) materials.
+- **Exact Pixel-Center UV Rasterization & Alpha-Independent Bake Hit-Mask (`scripts/blender_postprocess_template.py`)**:
+  - Fixed `rasterize_uv_occupancy()` to use exact Blender pixel-center scaling (`u * res`, `(1 - v) * res`) with top-left shared-edge tie-breaking.
+  - Added a dedicated temporary `Emission=1.0` hit-mask pass on zero background (restoring original high-poly materials cleanly), separating true interior ray misses (`bake_miss_pixels`), 1-px UV boundary differences (`uv_boundary_diff_pixels`), and outside UV gutters (`uv_outside_pixels`) without misclassifying legitimate black materials.
+- **Relative GLB URL Resolution & Encoding in HTML Reports (`cli.py`, `reports/html_report.py`)**:
+  - Computes relative POSIX paths from `out_html.parent` to the GLB (percent-encoding spaces, Japanese characters, `#`, etc., with safe non-overwriting copy fallback across drives) and distinguishes offline sections from the HTTP-served `<model-viewer>`.
+
+### Added (CI & Documentation Transparency)
+- Added `dist-out-of-tree` GitHub Actions job building both wheel and sdist (`python -m build`) and validating CLI commands & `TripoProvider` dry-run in fresh isolated venvs outside the source tree without `PYTHONPATH`.
+- Added `tests/test_v051_fixes.py` covering Items 01, 02, 03, 04, and 08 (including live localhost HTTP 200 verification for spaces/Japanese GLB paths).
+- Clarified benchmark denominators, human approvals, counterfactual vs. billed credit scope, and reproduction commands across `README.md`, `README.ja.md`, and `benchmarks/BENCHMARK_REPORT.md` (preserving `benchmarks/empirical_ablation_v05.json` unchanged).
+
 ## [0.5.0] - 2026-12-31
 
 ### Added

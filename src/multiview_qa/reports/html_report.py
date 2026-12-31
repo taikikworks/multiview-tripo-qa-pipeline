@@ -5,15 +5,19 @@ from __future__ import annotations
 import base64
 import html
 import json
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 BADGE_COLORS = {
     "PASS": "#16a34a",
     "HUMAN_APPROVED": "#2563eb",
     "WARN": "#d97706",
     "RETRY": "#d97706",
+    "INVALID_VOTES": "#d97706",
     "ESCALATED": "#ea580c",
     "FAIL": "#dc2626",
     "HUMAN_REJECTED": "#dc2626",
@@ -26,6 +30,59 @@ def _img_to_data_uri(path: Path) -> str:
     mime = "image/jpeg" if ext in ("jpg", "jpeg") else "image/png"
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def encode_relative_url(rel_path: str) -> str:
+    """Convert a POSIX/Windows relative path into a safely percent-encoded relative URL."""
+    posix = rel_path.replace("\\", "/")
+    parts = posix.split("/")
+    encoded_parts = [p if p in ("", ".", "..") else quote(p, safe="-_.~") for p in parts]
+    return "/".join(encoded_parts)
+
+
+def resolve_glb_reference(
+    html_out_path: Path,
+    *,
+    glb_file_path: Path | None = None,
+    glb_relative_path: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Compute a working relative GLB URL from html_out_path.parent.
+
+    Returns (encoded_url, display_path, note).
+    If glb_file_path resides on a different drive where relative paths cannot be computed,
+    safely copies it next to the HTML without overwriting existing files.
+    """
+    if glb_file_path is not None:
+        src = Path(glb_file_path).resolve()
+        html_dir = Path(html_out_path).resolve().parent
+        html_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            rel = os.path.relpath(src, html_dir).replace("\\", "/")
+            return encode_relative_url(rel), rel, None
+        except ValueError:
+            # Cross-drive fallback on Windows: copy alongside HTML without clobbering existing files
+            if src.is_file():
+                base = src.stem
+                ext = src.suffix or ".glb"
+                cand = html_dir / f"{base}{ext}"
+                idx = 1
+                while cand.exists():
+                    cand = html_dir / f"{base}_copy{idx}{ext}"
+                    idx += 1
+                shutil.copy2(src, cand)
+                rel = cand.name
+                note = (
+                    f"Source GLB was on a different drive ({src.drive}); copied non-destructively to '{rel}' "
+                    "next to the HTML report so HTTP serving works from the report directory."
+                )
+                return encode_relative_url(rel), rel, note
+            return None, None, f"Could not compute relative URL for cross-drive GLB path: {src}"
+
+    if glb_relative_path:
+        raw = glb_relative_path.replace("\\", "/")
+        return encode_relative_url(raw), raw, None
+
+    return None, None, None
 
 
 def _bar_html(label: str, score: float | None) -> str:
@@ -52,6 +109,7 @@ def generate_html_report(
     gate_session: dict[str, Any] | None = None,
     preview_images: dict[str, Path] | None = None,
     glb_relative_path: str | None = None,
+    glb_file_path: Path | None = None,
     embed_images: bool = True,
 ) -> Path:
     verdicts = [
@@ -63,6 +121,8 @@ def generate_html_report(
         overall = "FAIL"
     elif "ESCALATED" in verdicts or "BUDGET_EXCEEDED" in verdicts:
         overall = "ESCALATED"
+    elif "INVALID_VOTES" in verdicts:
+        overall = "INVALID_VOTES"
     elif "HUMAN_APPROVED" in verdicts:
         overall = "HUMAN_APPROVED"
     elif "WARN" in verdicts:
@@ -132,22 +192,39 @@ def generate_html_report(
         for label, img_p in preview_images.items():
             if not img_p.is_file():
                 continue
-            src = _img_to_data_uri(img_p) if embed_images else img_p.name
+            src = _img_to_data_uri(img_p) if embed_images else encode_relative_url(img_p.name)
             cards.append(
-                f'<figure class="card"><img src="{src}" alt="{html.escape(label)}" loading="lazy"/>'
+                f'<figure class="card"><img src="{html.escape(src, quote=True)}" alt="{html.escape(label, quote=True)}" loading="lazy"/>'
                 f"<figcaption>{html.escape(label)}</figcaption></figure>"
             )
         gallery_html = '<div class="gallery">' + "".join(cards) + "</div>"
 
+    glb_url, glb_display, glb_note = resolve_glb_reference(
+        out_path, glb_file_path=glb_file_path, glb_relative_path=glb_relative_path
+    )
     viewer_html = ""
-    if glb_relative_path:
+    if glb_url:
+        note_html = f'<p class="muted">{html.escape(glb_note)}</p>' if glb_note else ""
         viewer_html = f"""
         <section class="panel">
-          <h2>Interactive 3D Viewer</h2>
-          <p class="muted">Loads via <code>&lt;model-viewer&gt;</code> when opened over HTTP (e.g., <code>python -m http.server</code>).</p>
+          <h2>Interactive 3D Viewer (Requires HTTP &amp; External Script)</h2>
+          <p class="muted">
+            Scores, check breakdown, embedded diagnostics, and JSON below work fully offline as a standalone HTML file.
+            The interactive 3D preview loads <code>{html.escape(glb_display or glb_url)}</code> via external
+            <code>&lt;model-viewer&gt;</code> when served over HTTP from a common parent directory
+            (e.g. <code>python -m http.server</code>).
+          </p>
+          {note_html}
           <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/3.5.0/model-viewer.min.js"></script>
-          <model-viewer src="{html.escape(glb_relative_path)}" camera-controls auto-rotate shadow-intensity="1"
+          <model-viewer src="{html.escape(glb_url, quote=True)}" camera-controls auto-rotate shadow-intensity="1"
             style="width:100%;height:420px;background:#111827;border-radius:10px;"></model-viewer>
+        </section>
+        """
+    elif glb_note:
+        viewer_html = f"""
+        <section class="panel">
+          <h2>Interactive 3D Viewer Unavailable</h2>
+          <p class="muted">{html.escape(glb_note)}</p>
         </section>
         """
 
@@ -155,6 +232,7 @@ def generate_html_report(
         {
             "asset_name": asset_name,
             "overall_verdict": overall,
+            "glb_reference": glb_display,
             "mesh_report": mesh_report,
             "multiview_report": multiview_report,
             "reimport_report": reimport_report,
@@ -202,23 +280,23 @@ def generate_html_report(
   <header>
     <div>
       <h1>{html.escape(asset_name)}</h1>
-      <div class="muted">Generated {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}</div>
+      <div class="muted">Generated {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")} &middot; Offline dashboard (3D viewer requires HTTP + external script)</div>
     </div>
     <span class="badge">{html.escape(overall)}</span>
   </header>
 
   <section class="panel">
-    <h2>Scores & Key Metrics</h2>
+    <h2>Scores &amp; Key Metrics (Offline)</h2>
     {scores_html}
     <div class="kpis" style="margin-top:14px">{kpi_html}</div>
   </section>
 
   {viewer_html}
 
-  {f'<section class="panel"><h2>Visual Diagnostics</h2>{gallery_html}</section>' if gallery_html else ''}
+  {f'<section class="panel"><h2>Visual Diagnostics (Offline Embedded)</h2>{gallery_html}</section>' if gallery_html else ''}
 
   <section class="panel">
-    <h2>QA Check Breakdown</h2>
+    <h2>QA Check Breakdown (Offline)</h2>
     <table>
       <thead><tr><th>Stage</th><th>Check</th><th>Status</th><th>Details</th></tr></thead>
       <tbody>{checks_rows or '<tr><td colspan="4" class="muted">No checks recorded.</td></tr>'}</tbody>
@@ -226,7 +304,7 @@ def generate_html_report(
   </section>
 
   <section class="panel">
-    <h2>Raw JSON Audit Bundle</h2>
+    <h2>Raw JSON Audit Bundle (Offline)</h2>
     <details><summary>Expand full JSON</summary><pre>{html.escape(raw_bundle)}</pre></details>
   </section>
 </div>

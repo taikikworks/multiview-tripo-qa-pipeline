@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections import Counter
+from typing import Any, Sequence
+
+from multiview_qa.qa.gate import _normalize_verdict
 
 CATEGORY_SPECIALISTS: dict[str, list[str]] = {
     "humanoid": ["anatomy-critic", "topology-critic", "texture-critic", "rigging-critic", "export-critic", "game-ready-critic"],
@@ -34,61 +37,89 @@ def select_specialists(category: str, *, rigged: bool = False) -> list[str]:
     return base
 
 
-def _is_pass(v: str | None) -> bool:
-    return str(v or "").strip().upper() in ("OK", "PASS", "APPROVED")
-
-
-def evaluate_cross_model_panel(votes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Analyze agreement and unique defect catches across homogeneous or heterogeneous model panels.
+def evaluate_cross_model_panel(
+    votes: list[dict[str, Any]],
+    *,
+    expected_agents: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Analyze agreement and ballot integrity across homogeneous or heterogeneous model panels.
 
     Each vote dict: {"agent": "A", "model": "gemini-2.5-pro", "verdict": "PASS"|"FAIL", "reason": "..."}
     """
     if not votes:
         return {
+            "valid": False,
             "unanimous_pass": False,
             "pass_count": 0,
             "fail_count": 0,
+            "invalid_count": 0,
             "panel_size": 0,
             "unique_models": [],
             "heterogeneous": False,
             "agreement_rate": 0.0,
             "dissenting_models": [],
+            "validation_errors": ["Empty vote list"],
         }
 
-    passes = [v for v in votes if _is_pass(v.get("verdict"))]
-    fails = [v for v in votes if not _is_pass(v.get("verdict"))]
+    errors: list[str] = []
+    passes: list[dict[str, Any]] = []
+    fails: list[dict[str, Any]] = []
+    invalids: list[dict[str, Any]] = []
+    agent_ids: list[str] = []
+
+    for idx, v in enumerate(votes):
+        aid = v.get("agent")
+        if not isinstance(aid, str) or not aid.strip():
+            errors.append(f"Vote #{idx + 1} missing non-empty 'agent' ID")
+        else:
+            agent_ids.append(aid.strip())
+        nv = _normalize_verdict(v.get("verdict"))
+        if nv == "PASS":
+            passes.append(v)
+        elif nv == "FAIL":
+            fails.append(v)
+        else:
+            invalids.append(v)
+            errors.append(f"Vote #{idx + 1} ({aid or 'unknown'}) has invalid verdict={v.get('verdict')!r}")
+
+    dups = sorted(a for a, c in Counter(agent_ids).items() if c > 1)
+    if dups:
+        errors.append(f"Duplicate agent IDs in panel: {dups}")
+
+    if expected_agents is not None:
+        exp_set = {str(a).strip() for a in expected_agents}
+        if len(votes) != len(expected_agents):
+            errors.append(f"Expected {len(expected_agents)} votes, got {len(votes)}")
+        missing = sorted(exp_set - set(agent_ids))
+        extra = sorted(set(agent_ids) - exp_set)
+        if missing:
+            errors.append(f"Missing expected agents: {missing}")
+        if extra:
+            errors.append(f"Unexpected agents: {extra}")
+
     models = sorted({str(v.get("model", "unknown")) for v in votes})
     majority_is_pass = len(passes) >= len(fails)
     agreement = max(len(passes), len(fails)) / float(len(votes))
     dissent = [str(v.get("model", v.get("agent", "unknown"))) for v in (fails if majority_is_pass else passes)]
+    valid = len(errors) == 0
 
     return {
-        "unanimous_pass": len(fails) == 0,
+        "valid": valid,
+        "unanimous_pass": valid and len(fails) == 0 and len(invalids) == 0 and len(passes) == len(votes),
         "pass_count": len(passes),
         "fail_count": len(fails),
+        "invalid_count": len(invalids),
         "panel_size": len(votes),
         "unique_models": models,
         "heterogeneous": len(models) > 1,
         "agreement_rate": round(agreement, 4),
         "dissenting_models": dissent,
+        "validation_errors": errors,
     }
 
 
 def evaluate_ablation_experiment(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate Condition A-F benchmark records against independent ground-truth labels.
-
-    Each record:
-      {
-        "asset": "knight",
-        "condition": "E_quant_3agent_ref",
-        "ground_truth_defective": True/False,
-        "gate_rejected": True/False,
-        "retries": 1,
-        "human_intervened": False,
-        "duration_s": 420.0,
-        "credits": 50.0
-      }
-    """
+    """Aggregate Condition A-F benchmark records against independent ground-truth labels."""
     by_cond: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
         by_cond.setdefault(str(rec["condition"]), []).append(rec)
@@ -101,9 +132,9 @@ def evaluate_ablation_experiment(records: list[dict[str, Any]]) -> dict[str, Any
         tn = sum(1 for r in items if (not r["ground_truth_defective"]) and not r["gate_rejected"])
 
         n = len(items)
-        tpr = tp / (tp + fn) if (tp + fn) > 0 else 1.0  # defect detection rate (recall)
-        fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0  # false rejection rate
-        fnr = fn / (tp + fn) if (tp + fn) > 0 else 0.0  # false pass (defect leak) rate
+        tpr = tp / (tp + fn) if (tp + fn) > 0 else 1.0
+        fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+        fnr = fn / (tp + fn) if (tp + fn) > 0 else 0.0
         prec = tp / (tp + fp) if (tp + fp) > 0 else 1.0
         f1 = (2 * prec * tpr / (prec + tpr)) if (prec + tpr) > 0 else 0.0
 

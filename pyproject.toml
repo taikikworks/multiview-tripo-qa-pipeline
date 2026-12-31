@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multiview-tripo-qa-pipeline"
-version = "0.5.0"
+version = "0.5.1"
 description = "Multi-Agent QA-gated Multi-View -> Tripo3D -> Blender 5.2+ Game-Ready FBX/GLB 3D asset pipeline and quantitative 3D QA toolkit"
 readme = "README.md"
 license = {text = "MIT"}
@@ -26,6 +26,9 @@ multiview-qa = "multiview_qa.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+multiview_qa = ["presets/*.yaml", "presets/part_split/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

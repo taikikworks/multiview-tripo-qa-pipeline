@@ -18,35 +18,52 @@
 2. **Deterministic Multi-View & Consensus Gate (`multiview_qa` + `qa_gate`):** Quantitatively checks resolution, white background purity, edge cropping, height/ground drift, optional bilateral Mirror IoU, duplicates, and floating debris—paired with a coded 3/3 & 3+1 consensus state machine separating `PASS` from `HUMAN_APPROVED` and `ESCALATED`.
 3. **Billing-Safe Tripo3D Runner:** Accepts both `01_front.png` and `front.png`, validates images and output writability *before* billing, persists task IDs immediately for `--resume` recovery, and guards against double-billing on uncertain timeouts.
 4. **Honest Direct Re-Import QA in Blender 5.2+:** Verifies empty-scene **direct FBX and GLB re-imports before any material reconstruction**, compares them side-by-side against external 6-map 2K PBR reconstruction (`Preview/material_comparison.png`), uses exact UV triangle rasterization for padding/overlap/bake-miss detection, and writes `Preview/reimport_qa_report.json` with a real `PASS`/`FAIL` exit code.
-5. **Pre-Generation Risk Triage & Honest Failure Boundaries:** Flags structural Image-to-3D traps (like thin hinged laptops) *before* spending credits, backed by an empirical **7-category, 7-asset benchmark** and a real **Condition A–E ablation study** (`F1: 0.000 → 0.667 → 0.875 → 1.000`, `-40%` credits per clean pass).
+5. **Pre-Generation Risk Triage & Honest Failure Boundaries:** Flags structural Image-to-3D traps (like thin hinged laptops) *before* spending credits, backed by a **7-category asset showcase**, a **14-snapshot Condition A–E comparative analysis** across 4 subjects, and a zero-API **synthetic fault-injection test** (`F1 = 1.000`).
 
 ---
 
 ## 10-Second Quickstart (No API Key or Blender Required!)
 
-Try the offline quantitative QA tools immediately on the bundled sample assets:
+### Option A: Install via `pip` and Inspect Your Own `.glb` / `.obj`
+
+Installing from Git or a wheel bundles all 16 QA presets, 2 part-split manifests, and the synthetic benchmark directly inside the package (note: `pip install` does not unpack the repository's `examples/` folder into your current directory):
 
 ```bash
-pip install -e .
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.1"
 
-# 1. Inspect a 3D GLB against Unity game-ready rules + generate an HTML dashboard
-multiview-qa inspect examples/sample_asset.glb --preset unity --html-out out/demo_report.html
+# 1. List all 16 built-in presets & 2 part-split manifests
+multiview-qa presets
 
-# 2. Run quantitative orthographic QA on multi-view reference images
-multiview-qa check-views examples/sample_views --preset humanoid
+# 2. Inspect any local GLB against Unity rules + generate an HTML report
+multiview-qa inspect path/to/your_model.glb --preset unity --html-out out/report.html
 
-# 3. Check pre-generation Image-to-3D failure risk before spending credits
+# 3. Check pre-generation Image-to-3D risk & part-split plan
 multiview-qa risk "fictional 14-inch laptop"
+multiview-qa plan-parts "fictional 14-inch laptop"
 
-# 4. Run zero-API synthetic fault-injection QA benchmark (TPR / FPR / F1)
+# 4. Run zero-API synthetic fault-injection QA test (7 procedural meshes, F1 = 1.000)
 multiview-qa benchmark-synthetic
-
-# 5. Dry-run the Tripo3D runner without an API key (validates views, paths & budget)
-python scripts/tripo_multiview_runner.py \
-  --dry-run --input-dir examples/sample_views --out-glb out/demo.glb --strict-views
 ```
 
-*(Without `pip install -e .`, you can also invoke `python scripts/mesh_qa.py ...` and `python scripts/multiview_qa.py ...` directly.)*
+### Option B: Clone the Repository to Try the Bundled `examples/`
+
+```bash
+git clone https://github.com/taikikworks/multiview-tripo-qa-pipeline.git
+cd multiview-tripo-qa-pipeline
+pip install -e .
+
+# 1. Inspect the bundled sample GLB + generate HTML report (links ../examples/sample_asset.glb)
+multiview-qa inspect examples/sample_asset.glb --preset unity --html-out out/demo_report.html
+
+# 2. Run quantitative orthographic QA on the bundled multi-view sample images
+multiview-qa check-views examples/sample_views --preset humanoid
+
+# 3. Dry-run the Tripo3D runner without an API key (validates views, paths & credit budget)
+python scripts/tripo_multiview_runner.py \
+  --dry-run --input-dir examples/sample_views --out-glb out/demo.glb --strict-views --max-credits 60
+```
+
+*(To view the interactive `<model-viewer>` inside `out/demo_report.html`, serve the repository root over HTTP via `python -m http.server` and open `http://localhost:8000/out/demo_report.html`. All KPI cards, check tables, embedded diagnostics, and JSON work fully offline as a standalone HTML file.)*
 
 ---
 
@@ -156,19 +173,24 @@ flowchart TD
 
 ---
 
-## Empirical 7-Asset Benchmark & Condition A–E Ablation
+## Empirical Benchmark & Evaluation Scope
 
-Full dataset and analysis: [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) · [benchmarks/empirical_ablation_v05.json](benchmarks/empirical_ablation_v05.json).
+We keep three distinct evaluations separate so denominators and assumptions stay transparent:
+1. **7-Category Asset Showcase:** 7 completed/boundary showcase assets (`medieval_knight`, `triceratops`, `slr_camera`, `fictional_laptop`, `wooden_armchair`, `battle_axe`, `shiba_inu`). Actual Tripo3D credits billed for the 3 new `v0.5.0` assets totaled **180 credits** (60 credits each, Attempt 1 pass).
+2. **Condition A–E Comparative Study (14 Stage Snapshots from 4 Subjects):** Uses **14 recorded stage snapshots** (8 defective + 6 clean) from 4 subjects (`wooden_armchair`, `battle_axe`, `shiba_inu`, `fictional_laptop`). Under Condition E (which includes explicit human `HUMAN_APPROVED` decisions), all 8 defective and 6 clean snapshots matched the recorded ground truth (`F1 = 1.000`). The simulated credit aggregate per clean-passing stage dropped **40%** from Condition A (`100.0` credits = `600 ÷ 6`) to Condition E (`60.0` credits = `360 ÷ 6`). Because multiple stages from the same subjects are included and Conditions A–D are counterfactual replays over recorded stages, actual billed cost per finished asset and detection rates on unseen subjects require separate future validation.
+3. **Synthetic Fault-Injection Test (`multiview-qa benchmark-synthetic`):** Offline procedural test over 7 controlled meshes (2 clean + 5 defect-injected) verifying quantitative mesh QA (`F1 = 1.000`, zero API cost).
 
-### Condition A–E Ablation (14 Real Observed Pipeline Gate Snapshots)
+Full dataset, formulas, and reproduction command: [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) · [benchmarks/empirical_ablation_v05.json](benchmarks/empirical_ablation_v05.json).
 
-| Condition | Gate Configuration | Defect Detection (TPR) | Defect Leak (FNR) | False Reject (FPR) | F1 Score | Credits / Good Pass |
+### Condition A–E Comparative Replay (14 Recorded Stage Snapshots from 4 Subjects)
+
+| Condition | Gate Configuration | Defect Detection (TPR) | Defect Leak (FNR) | False Reject (FPR) | F1 Score | Simulated Credits / Clean Stage |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: |
-| **A** | No QA (raw inputs directly to Tripo3D & export) | `0.0%` | `100.0%` | `0.0%` | `0.000` | `100.0` |
-| **B** | 1-Agent Blind Critic *(Agent B alone)* | `50.0%` | `50.0%` | `0.0%` | `0.667` | `90.0` |
-| **C** | 3-Agent Unanimous Blind Panel (`3/3 OK`) | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
-| **D** | Quantitative QA (`multiview_qa`) + 3-Agent Blind | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
-| **E** | **Full Pipeline** *(Quant + 3-Agent + 3+1 Ref + Direct FBX/GLB & Texture QA + `HUMAN_APPROVED`)* | **`100.0%`** | **`0.0%`** | **`0.0%`** | **`1.000`** | **`60.0`** |
+| **A** | No QA *(counterfactual replay)* | `0.0%` (0/8) | `100.0%` (8/8) | `0.0%` (0/6) | `0.000` | `100.0` (`600÷6`) |
+| **B** | 1-Agent Blind Critic *(Agent B alone, replay)* | `50.0%` (4/8) | `50.0%` (4/8) | `0.0%` (0/6) | `0.667` | `90.0` (`540÷6`) |
+| **C** | 3-Agent Unanimous Blind Panel *(replay)* | `87.5%` (7/8) | `12.5%` (1/8) | `16.7%` (1/6) | `0.875` | `60.0` (`300÷5`) |
+| **D** | Quantitative QA + 3-Agent Blind *(replay)* | `87.5%` (7/8) | `12.5%` (1/8) | `16.7%` (1/6) | `0.875` | `60.0` (`300÷5`) |
+| **E** | **Full Pipeline** *(Quant + 3-Agent + 3+1 Ref + Direct FBX/GLB & Texture QA + `HUMAN_APPROVED`)* | **`100.0%`** (8/8) | **`0.0%`** (0/8) | **`0.0%`** (0/6) | **`1.000`** | **`60.0`** (`360÷6`) |
 
 ### 7-Category Asset Results
 
@@ -208,19 +230,17 @@ Full dataset and analysis: [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK
 multiview-tripo-qa-pipeline/
 ├── pyproject.toml                         # Package & `multiview-qa` CLI entry point
 ├── src/multiview_qa/
-│   ├── cli.py                             # inspect / check-views / risk / report / presets
-│   ├── config.py                          # Preset loader
+│   ├── cli.py                             # inspect / check-views / check-textures / compare / risk / plan-parts / report / benchmark-synthetic
+│   ├── config.py                          # importlib.resources preset loader
+│   ├── part_split.py                      # Part-split planner
 │   ├── risk.py                            # Pre-generation failure risk classifier
-│   ├── qa/
-│   │   ├── multiview.py                   # Quantitative multi-view image QA
-│   │   ├── mesh.py                        # Pure-Python GLB/OBJ + Blender bmesh QA
-│   │   └── gate.py                        # 3/3 & 3+1 consensus state machine & blind staging
-│   ├── blender/
-│   │   └── mesh_inspect_worker.py         # Blender 5.2+ bmesh + BVHTree deep inspector
-│   └── reports/
-│       └── html_report.py                 # Standalone HTML QA dashboard generator
-├── scripts/                               # Standalone runnable CLI & Blender scripts
-├── presets/                               # Category & game-engine YAML QA presets
+│   ├── presets/                           # Packaged 16 YAML QA presets + 2 part_split manifests
+│   ├── benchmarks/                        # Packaged synthetic fault-injection benchmark
+│   ├── providers/                         # Pluggable MeshProvider registry + packaged tripo_runner.py
+│   ├── qa/                                # multiview, mesh, compare, texture, gate, consensus, multi_model
+│   ├── blender/                           # Blender 5.2+ bmesh + BVHTree deep inspector
+│   └── reports/                           # Standalone HTML QA dashboard generator
+├── scripts/                               # Standalone Blender post-process/rig/assemble & compat CLI wrappers
 ├── agents/                                # Independent read-only QA Critic prompts
 ├── skill/nanobanana-tripo-fbx/            # End-to-end Antigravity orchestration skill
 ├── examples/                              # API-key-free sample views + watertight sample GLB

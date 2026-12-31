@@ -1,6 +1,17 @@
-# Empirical 7-Asset Benchmark & Condition A–E Ablation Report (`v0.5.0`)
+# Empirical 7-Asset Benchmark & Condition A–E Ablation Report (`v0.5.0` / `v0.5.1`)
 
-This report documents the empirical performance of `multiview-tripo-qa-pipeline` across **7 distinct asset categories** (`humanoid`, `dinosaur`, `hard_surface`, `difficult_hinged`, `furniture`, `weapon`, `quadruped`) and presents a controlled **Condition A–E ablation analysis** over **14 real observed pipeline gate snapshots** (`benchmarks/empirical_ablation_v05.json`).
+This report separates three distinct evaluations so denominators, human approvals, and actual vs. simulated credit figures remain explicit:
+1. **7-Category Asset Showcase:** 7 published subjects (`medieval_knight`, `triceratops`, `slr_camera`, `fictional_laptop`, `wooden_armchair`, `battle_axe`, `shiba_inu`). Actual Tripo3D credits billed during the `v0.5.0` live run across the 3 new subjects totaled **180 credits** (`60` credits each, Attempt 1 pass).
+2. **Condition A–E Comparative Study (`benchmarks/empirical_ablation_v05.json`):** Uses **14 recorded stage snapshots** (8 ground-truth defective + 6 clean) from **4 subjects** (`wooden_armchair`, `battle_axe`, `shiba_inu`, `fictional_laptop`). Under Condition E (which includes explicit `HUMAN_APPROVED` human escalations), all 8 defective and 6 clean snapshots matched the recorded ground truth (`F1 = 1.000`). The simulated credit aggregate per clean-passing stage fell **40%** from Condition A (`100.0` credits = `600 ÷ 6`) to Condition E (`60.0` credits = `360 ÷ 6`). Because multiple stages from the same subjects are included and Conditions A–D represent counterfactual replays over recorded stages, actual per-finished-asset billed cost and unseen-subject generalization require separate future benchmarks.
+3. **Zero-API Synthetic Fault-Injection Test (`multiview-qa benchmark-synthetic`):** 7 procedurally generated meshes (2 clean + 5 defect-injected) verifying quantitative mesh QA (`F1 = 1.000`).
+
+### Reproducing the Condition A–E Aggregation from Raw Data
+
+The raw `v0.5.0` dataset (`benchmarks/empirical_ablation_v05.json`) is preserved unchanged. Reproduce the exact table at any time via:
+
+```bash
+python -c "import json; from pathlib import Path; from multiview_qa.qa.consensus import evaluate_ablation_experiment; d=json.loads(Path('benchmarks/empirical_ablation_v05.json').read_text(encoding='utf-8')); print(json.dumps(evaluate_ablation_experiment(d['ablation_records']), indent=2))"
+```
 
 ---
 
@@ -20,17 +31,17 @@ This report documents the empirical performance of `multiview-tripo-qa-pipeline`
 
 ---
 
-## 2. Controlled Ablation Study (Conditions A–E)
+## 2. Controlled Comparative Study (Conditions A–E — 14 Stage Snapshots from 4 Subjects)
 
-Computed directly by `multiview_qa.qa.consensus.evaluate_ablation_experiment()` over **14 real observed gate snapshots** (8 ground-truth defective states + 6 ground-truth clean states) recorded in [`empirical_ablation_v05.json`](empirical_ablation_v05.json):
+Computed directly by `multiview_qa.qa.consensus.evaluate_ablation_experiment()` over **14 recorded stage snapshots** (8 ground-truth defective + 6 clean) from 4 subjects (`wooden_armchair`, `battle_axe`, `shiba_inu`, `fictional_laptop`) stored in [`empirical_ablation_v05.json`](empirical_ablation_v05.json). **Note:** Credits in Conditions A–D are counterfactual replay sums across the 14 snapshots (`600`, `540`, `300`, `300`) and Condition E totals `360` across the 14 snapshots (including `180` across the 3 failed laptop attempts + `180` actually paid for the 3 new `v0.5.0` assets):
 
-| Condition | Gate Configuration | TP | FN (Leaks) | FP | TN | Defect Detection (TPR) | Defect Leak Rate (FNR) | False Reject (FPR) | F1 Score | Credits / Good Pass |
+| Condition | Gate Configuration | TP | FN (Leaks) | FP | TN | Defect Detection (TPR) | Defect Leak Rate (FNR) | False Reject (FPR) | F1 Score | Simulated Credits / Clean Stage |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| **A** | No QA (raw inputs directly to Tripo3D & export) | 0 | 8 | 0 | 6 | `0.0%` | `100.0%` | `0.0%` | `0.000` | `100.0` |
-| **B** | 1-Agent Blind Critic *(Agent B alone)* | 4 | 4 | 0 | 6 | `50.0%` | `50.0%` | `0.0%` | `0.667` | `90.0` |
-| **C** | 3-Agent Unanimous Blind Panel (`3/3 OK`) | 7 | 1 | 1 | 5 | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
-| **D** | Quantitative QA (`multiview_qa`) + 3-Agent Blind | 7 | 1 | 1 | 5 | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** |
-| **E** | **Full Pipeline** *(Quant + 3-Agent + 3+1 Ref + Direct FBX/GLB & Texture QA + `HUMAN_APPROVED` Escalation)* | **8** | **0** | **0** | **6** | **`100.0%`** | **`0.0%`** | **`0.0%`** | **`1.000`** | **`60.0`** |
+| **A** | No QA *(counterfactual replay)* | 0 | 8 | 0 | 6 | `0.0%` | `100.0%` | `0.0%` | `0.000` | `100.0` (`600÷6`) |
+| **B** | 1-Agent Blind Critic *(Agent B alone, replay)* | 4 | 4 | 0 | 6 | `50.0%` | `50.0%` | `0.0%` | `0.667` | `90.0` (`540÷6`) |
+| **C** | 3-Agent Unanimous Blind Panel *(replay)* | 7 | 1 | 1 | 5 | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** (`300÷5`) |
+| **D** | Quantitative QA (`multiview_qa`) + 3-Agent Blind *(replay)* | 7 | 1 | 1 | 5 | `87.5%` | `12.5%` | `16.7%` | `0.875` | **`60.0`** (`300÷5`) |
+| **E** | **Full Pipeline** *(Quant + 3-Agent + 3+1 Ref + Direct FBX/GLB & Texture QA + `HUMAN_APPROVED` Escalation)* | **8** | **0** | **0** | **6** | **`100.0%`** | **`0.0%`** | **`0.0%`** | **`1.000`** | **`60.0`** (`360÷6`) |
 
 ### Concrete Defects Caught Only by Stronger Gates
 

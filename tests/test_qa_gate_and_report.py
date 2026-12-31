@@ -64,7 +64,11 @@ class TestQAGateAndReport(unittest.TestCase):
             sess.record_evaluation(
                 evaluate_phase2_round(
                     geometry_report={"verdict": "PASS"},
-                    blind_reports=[{"verdict": "OK"}, {"verdict": "NG"}, {"verdict": "NG"}],
+                    blind_reports=[
+                        {"agent": "A", "verdict": "OK"},
+                        {"agent": "B", "verdict": "NG"},
+                        {"agent": "C", "verdict": "NG"},
+                    ],
                     round_num=3,
                 ),
                 credits_delta=0,

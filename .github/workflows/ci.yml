@@ -14,11 +14,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
+      - name: Install editable package and dev dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Run unit & integration tests
+      - name: Run unit & regression tests
         run: pytest -v
       - name: Syntax check Blender & benchmark scripts
         run: |
@@ -34,3 +34,84 @@ jobs:
           multiview-qa compare examples/sample_asset.glb examples/sample_asset.glb
           multiview-qa benchmark-synthetic
           python scripts/tripo_multiview_runner.py --dry-run --input-dir examples/sample_views --out-glb /tmp/ci_dry.glb --strict-views
+
+  dist-out-of-tree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          ls -la dist/
+      - name: Verify wheel and sdist in clean isolated venvs outside source tree
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH
+          WHEEL=$(ls dist/*.whl | head -n 1)
+          SDIST=$(ls dist/*.tar.gz | head -n 1)
+          REPO_DIR=$(pwd)
+
+          for KIND in wheel sdist; do
+            ART="$WHEEL"
+            if [ "$KIND" = "sdist" ]; then
+              ART="$SDIST"
+            fi
+            echo "=== Testing $KIND: $ART ==="
+            VENV="/tmp/venv_${KIND}"
+            WORKDIR="/tmp/out_of_tree_${KIND}"
+            rm -rf "$VENV" "$WORKDIR"
+            python -m venv "$VENV"
+            "$VENV/bin/python" -m pip install --upgrade pip
+            "$VENV/bin/pip" install "$ART"
+
+            mkdir -p "$WORKDIR"
+            cp -r "$REPO_DIR/examples" "$WORKDIR/examples"
+            cd "$WORKDIR"
+
+            # 1. Verify CLI commands outside repository tree without PYTHONPATH
+            "$VENV/bin/multiview-qa" presets > presets.json
+            "$VENV/bin/multiview-qa" inspect examples/sample_asset.glb --preset unity --html-out out/demo_report.html --json-out out/inspect.json
+            "$VENV/bin/multiview-qa" check-views examples/sample_views --preset humanoid --json-out out/views.json
+            "$VENV/bin/multiview-qa" plan-parts "fictional 14-inch laptop" --json-out out/plan.json
+            "$VENV/bin/multiview-qa" benchmark-synthetic --json-out out/synth.json
+
+            # 2. Assert counts, verdicts, HTML relative GLB reference, non-empty parts, and TripoProvider dry_run
+            "$VENV/bin/python" - <<'PY'
+          import json, re
+          from pathlib import Path
+          from multiview_qa.providers import get_provider
+
+          presets = json.loads(Path("presets.json").read_text(encoding="utf-8"))
+          assert len(presets["presets"]) == 16, f"Expected 16 presets, got {presets}"
+          assert len(presets["part_split_manifests"]) == 2, f"Expected 2 part-split manifests, got {presets}"
+
+          ins = json.loads(Path("out/inspect.json").read_text(encoding="utf-8"))
+          assert ins["verdict"] in ("PASS", "WARN"), f"Unexpected inspect verdict: {ins}"
+
+          html_path = Path("out/demo_report.html")
+          assert html_path.is_file(), "HTML report not created"
+          m = re.search(r'<model-viewer\s+src="([^"]+)"', html_path.read_text(encoding="utf-8"))
+          assert m is not None, "Missing <model-viewer src=...> in HTML report"
+          rel_glb = (html_path.parent / m.group(1)).resolve()
+          assert rel_glb.is_file(), f"HTML GLB reference does not resolve to existing file: {m.group(1)} -> {rel_glb}"
+
+          views = json.loads(Path("out/views.json").read_text(encoding="utf-8"))
+          assert views["verdict"] == "PASS", f"Unexpected views verdict: {views}"
+
+          plan = json.loads(Path("out/plan.json").read_text(encoding="utf-8"))
+          assert len(plan["parts"]) > 0, f"Expected non-empty parts list: {plan}"
+
+          synth = json.loads(Path("out/synth.json").read_text(encoding="utf-8"))
+          assert synth["summary"]["f1_score"] >= 0.99, f"Unexpected synthetic F1: {synth}"
+
+          prov = get_provider("tripo3d")
+          res = prov.generate(Path("examples/sample_views"), Path("out/provider_dry.glb"), dry_run=True, strict_views=True)
+          assert res.status == "dry_run_ok", f"Unexpected provider dry_run status: {res}"
+          print("ALL OUT-OF-TREE ASSERTIONS PASSED!")
+          PY
+            cd "$REPO_DIR"
+          done

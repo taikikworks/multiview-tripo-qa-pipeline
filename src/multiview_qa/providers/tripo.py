@@ -1,4 +1,4 @@
-"""Tripo3D v2 OpenAPI provider wrapper delegating to resilient scripts/tripo_multiview_runner.py."""
+"""Tripo3D v2 OpenAPI provider wrapper delegating to installed multiview_qa.providers.tripo_runner."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from multiview_qa.config import REPO_ROOT
 from multiview_qa.providers.base import GenerationResult, MeshProvider
 
 
@@ -19,11 +18,11 @@ class TripoProvider(MeshProvider):
         return True
 
     def generate(self, input_dir: Path, out_path: Path, **options: Any) -> GenerationResult:
-        runner = REPO_ROOT / "scripts" / "tripo_multiview_runner.py"
         summary_p = Path(out_path).with_suffix(".summary.json")
         cmd = [
             sys.executable,
-            str(runner),
+            "-m",
+            "multiview_qa.providers.tripo_runner",
             "--input-dir",
             str(input_dir),
             "--out-glb",

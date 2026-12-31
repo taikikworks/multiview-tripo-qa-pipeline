@@ -126,8 +126,19 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
-    if path.suffix.lower() == ".json":
+    resolved = path
+    if not resolved.is_file():
+        repo_root = Path(__file__).resolve().parent.parent
+        name = path.name if path.suffix else f"{path.name}.yaml"
+        for cand in (
+            repo_root / path,
+            repo_root / "src" / "multiview_qa" / "presets" / "part_split" / name,
+        ):
+            if cand.is_file():
+                resolved = cand
+                break
+    text = resolved.read_text(encoding="utf-8")
+    if resolved.suffix.lower() == ".json":
         return json.loads(text)
     if yaml is not None:
         return yaml.safe_load(text) or {}
