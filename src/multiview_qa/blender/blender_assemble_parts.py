@@ -34,7 +34,7 @@ except ImportError:
     yaml = None
 
 
-def _load_evaluate_assembly_geometry():
+def _load_assembly_qa_module():
     """Load pure-Python assembly QA helper directly so Blender's embedded Python needs no extra sys.path."""
     helper_path = Path(__file__).resolve().parent.parent / "qa" / "assembly.py"
     spec = importlib.util.spec_from_file_location("_multiview_qa_assembly", helper_path)
@@ -42,10 +42,14 @@ def _load_evaluate_assembly_geometry():
         raise RuntimeError(f"Failed to load assembly QA helper from {helper_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.evaluate_assembly_geometry
+    return mod
 
 
-evaluate_assembly_geometry = _load_evaluate_assembly_geometry()
+_asm_qa = _load_assembly_qa_module()
+evaluate_assembly_geometry = _asm_qa.evaluate_assembly_geometry
+validate_manifest_parts = _asm_qa.validate_manifest_parts
+build_mesh_bvh = _asm_qa.build_mesh_bvh
+evaluate_part_contact = _asm_qa.evaluate_part_contact
 
 
 def parse_args() -> argparse.Namespace:
@@ -328,6 +332,15 @@ def aim_cam(cam_obj: bpy.types.Object, loc: Vector, target: Vector, up: Vector) 
     )
 
 
+def extract_world_mesh(ob: bpy.types.Object) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    """Return world-space vertices and triangle vertex index triples for a mesh object."""
+    ob.data.calc_loop_triangles()
+    mw = ob.matrix_world
+    verts = [(p.x, p.y, p.z) for p in (mw @ v.co for v in ob.data.vertices)]
+    tris = [(int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])) for t in ob.data.loop_triangles]
+    return verts, tris
+
+
 def main() -> int:
     args = parse_args()
     manifest_path = Path(args.manifest).resolve()
@@ -344,43 +357,48 @@ def main() -> int:
     max_gap_m = float(qa_cfg.get("max_parent_gap_m", 0.01))
     max_ov_ratio = float(qa_cfg.get("max_part_overlap_ratio", 0.35))
 
+    # Validate manifest part IDs & parent references BEFORE creating meshes or reporting outputs
+    manifest_check = validate_manifest_parts(manifest)
+    if not manifest_check["ok"]:
+        report = {
+            "verdict": "FAIL",
+            "asset_name": asset_name,
+            "manifest": str(manifest_path),
+            "part_count": 0,
+            "total_triangles": 0,
+            "dimensions_m": [0.0, 0.0, 0.0],
+            "z_min_m": 0.0,
+            "parts": {},
+            "part_qa_checks": {},
+            "contacts": [],
+            "outputs": {
+                "glb": None,
+                "fbx": None,
+                "preview_sheet": None,
+            },
+            "failures": manifest_check["errors"],
+            "warnings": [],
+        }
+        rep_path = preview_dir / "assembly_qa_report.json"
+        rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print("@@ASSEMBLY@@" + json.dumps({"verdict": "FAIL", "report": str(rep_path)}, ensure_ascii=False))
+        return 2
+
     bpy.ops.wm.read_factory_settings(use_empty=True)
     parts_by_id: dict[str, bpy.types.Object] = {}
     aabbs: dict[str, tuple[Vector, Vector]] = {}
+    part_bvhs: dict[str, Any] = {}
 
     for part in manifest.get("parts", []):
+        pid = str(part["id"]).strip()
         ob = create_part_object(part, manifest_path.parent)
-        parts_by_id[ob.name] = ob
-        aabbs[ob.name] = world_aabb(ob)
+        parts_by_id[pid] = ob
+        aabbs[pid] = world_aabb(ob)
 
     if not parts_by_id:
         raise RuntimeError("Manifest defined 0 parts")
 
-    # Audit parent-child attachment gaps & interpenetration
-    failures: list[str] = []
-    warnings: list[str] = []
-    contacts: list[dict[str, Any]] = []
-
-    for part in manifest.get("parts", []):
-        pid = str(part["id"])
-        parent_id = part.get("parent")
-        if not parent_id or parent_id not in aabbs:
-            continue
-        gap, ov = aabb_gap_and_overlap(*aabbs[pid], *aabbs[parent_id])
-        contacts.append(
-            {
-                "part": pid,
-                "parent": parent_id,
-                "gap_m": round(gap, 6),
-                "overlap_ratio": round(ov, 4),
-            }
-        )
-        if gap > max_gap_m:
-            failures.append(f"floating_part:{pid}->{parent_id} gap={gap:.5f}m > {max_gap_m}m")
-        if ov > max_ov_ratio:
-            warnings.append(f"high_overlap:{pid}->{parent_id} overlap_ratio={ov:.3f} > {max_ov_ratio}")
-
-    # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs from actual meshes
+    # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs & BVHs from actual meshes
     all_mins = [a[0] for a in aabbs.values()]
     pre_z_min = min(v.z for v in all_mins)
     if abs(pre_z_min) > 1e-6:
@@ -393,6 +411,57 @@ def main() -> int:
     post_maxs = [a[1] for a in post_aabbs.values()]
     g_min = Vector((min(v.x for v in post_mins), min(v.y for v in post_mins), min(v.z for v in post_mins)))
     g_max = Vector((max(v.x for v in post_maxs), max(v.y for v in post_maxs), max(v.z for v in post_maxs)))
+
+    failures: list[str] = []
+    warnings: list[str] = []
+    contacts: list[dict[str, Any]] = []
+
+    # Build reusable per-part triangle BVH once from final world-space vertices
+    bvh_errors: dict[str, str] = {}
+    for pid, ob in parts_by_id.items():
+        try:
+            verts, tris = extract_world_mesh(ob)
+            part_bvhs[pid] = build_mesh_bvh(verts, tris)
+        except Exception as exc:
+            bvh_errors[pid] = str(exc)
+            failures.append(f"unmeasurable_mesh: part={pid} reason={exc}")
+
+    # Audit parent-child real mesh surface gaps & AABB overlap warnings
+    for part in manifest.get("parts", []):
+        pid = str(part["id"]).strip()
+        raw_parent = part.get("parent")
+        if raw_parent is None:
+            continue
+        parent_id = str(raw_parent).strip()
+        if parent_id not in parts_by_id:
+            failures.append(f"missing_parent: part={pid} parent={parent_id}")
+            continue
+        if pid in bvh_errors or parent_id in bvh_errors:
+            failures.append(
+                f"unmeasurable_contact:{pid}->{parent_id} reason=missing_mesh_bvh "
+                f"({bvh_errors.get(pid) or bvh_errors.get(parent_id)})"
+            )
+            continue
+        child_bb = post_aabbs[pid]
+        parent_bb = post_aabbs[parent_id]
+        cres = evaluate_part_contact(
+            part_id=pid,
+            parent_id=parent_id,
+            child_bvh=part_bvhs[pid],
+            parent_bvh=part_bvhs[parent_id],
+            child_aabb=((child_bb[0].x, child_bb[0].y, child_bb[0].z), (child_bb[1].x, child_bb[1].y, child_bb[1].z)),
+            parent_aabb=((parent_bb[0].x, parent_bb[0].y, parent_bb[0].z), (parent_bb[1].x, parent_bb[1].y, parent_bb[1].z)),
+            max_parent_gap_m=max_gap_m,
+            max_part_overlap_ratio=max_ov_ratio,
+        )
+        contacts.append(cres["contact"])
+        failures.extend(cres["failures"])
+        warnings.extend(cres["warnings"])
+
+    if len(contacts) != manifest_check["expected_contact_count"] and not bvh_errors:
+        failures.append(
+            f"contact_count_mismatch: measured={len(contacts)} expected={manifest_check['expected_contact_count']}"
+        )
 
     post_aabbs_tuples = {
         pid: ((a_min.x, a_min.y, a_min.z), (a_max.x, a_max.y, a_max.z))

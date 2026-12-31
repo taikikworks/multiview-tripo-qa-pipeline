@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.3"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.4"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -93,11 +93,11 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **セッション予算・入力検証・接地検査とブラインド作業フォルダ保護 (`v0.5.3`):**
-> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`・Runner・`GateSession` / `scripts/qa_gate.py` は共通の有限非負数値検証を行い、負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否します。既存の state ファイルで累計消費（`credits_spent`）が欠損・破損している場合は `CORRUPTED_STATE`（終了コード `2`）で停止し、原本ファイルを 1 バイトも書き換えません。
-> - Phase 3 で予算上限（`0` を含む）が有効なとき、**`next_attempt_estimated_credits` の省略および `null`** は「次回費用不明」として自動再生成を停止（`BUDGET_EXCEEDED` / `action="halt_budget_unknown_cost"` / `do_not_regenerate_asset=true`）します。一方、**明示的な `0`** は有効な 0 クレジット見積として区別して扱います。
-> - `stage_blind_images(source_images, staging_dir)` は `staging_dir` 配下に実行ごとの専用 `blind_<unique>` サブディレクトリを作成し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
-> - パーツ分割組み立て（`blender_assemble_parts.py` + `multiview_qa.qa.assembly`）は全体の接地補正後に各部品のワールド AABB を再計算し、`ground_part`（本体底面の接地）および `dimension_part`（ヒンジ等のワールド寸法）を部品単位で検査します。許容差超過や指定部品欠損時は原因付きで `FAIL`（終了コード `2`）を返し、`Preview/assembly_qa_report.json` に部品別実測値を記録します。
+> **状態ファイルの共有・実メッシュ距離・親参照検証と予算保護 (`v0.5.4`):**
+> - **状態ファイル共有条件（`GateSession`）:** 同一ローカルファイルシステム上で複数スレッドや別プロセスが同じ `--state-json` を共有する場合、固定の別ファイル `<state>.lock`（Windows は `msvcrt.locking`・POSIX は `fcntl.flock`＋プロセス内スレッドロック）と一意な一時ファイル経由の `os.replace()` で「最新読込 → 検証 → 判定 → 保存」を直列化します。発生済み消費・`accounted_task_ids`・履歴・人の判定・より厳しい上限が後勝ちで消えず、古いスナップショットの直接 `save()` は `ConcurrentStateModificationError` で拒否されます（外部 API 通信中はロックを保持せず、未送信の将来課金予約は対象外です）。
+> - **予算入力検証と「見積省略／明示 `0`」:** Gate・Runner・`TripoProvider` は負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否し、破損 state は `CORRUPTED_STATE`（終了コード `2`）で原本を 1 バイトも変更しません。有効上限（`0` を含む）の下で `next_attempt_estimated_credits` の省略・`null` は費用不明として停止し、明示的な `0` のみ 0 クレジット見積として扱います。
+> - **実メッシュ距離フィールドと親参照エラー（`qa/assembly.py` + `blender_assemble_parts.py`）:** `Preview/assembly_qa_report.json` の `contacts[]` では、`gap_m` および `mesh_gap_m` に合否判定の根拠となる実三角形メッシュ間の最短表面距離（対 `max_parent_gap_m`）を記録し、従来の外接箱距離は `aabb_gap_m` へ分離しています（`measurement_method`・`overlap_ratio` も併記）。部品生成前に全 ID と `parent` 参照を検証し（親なしルートおよび子先出し記述は許可）、未定義の親（例：`hinge_typo`）・重複 ID・空 ID・自己参照は `verdict="FAIL"`（終了コード `2`・`contacts: []`）でレポート出力して停止します。
+> - **ブラインド作業フォルダ保護:** `stage_blind_images()` は実行ごとの専用 `blind_<unique>` サブディレクトリを使用し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影
 ```bash

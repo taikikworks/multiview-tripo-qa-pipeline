@@ -82,11 +82,17 @@ jobs:
 
             # 2. Assert counts, verdicts, HTML relative GLB reference, packaged assembly paths, and TripoProvider budgets
             "$VENV/bin/python" - <<'PY'
-          import json, re
+          import json, math, re, tempfile
           from pathlib import Path
           from multiview_qa.part_split import load_part_split_manifest
           from multiview_qa.providers import get_provider
-          from multiview_qa.qa.assembly import evaluate_assembly_geometry
+          from multiview_qa.qa.assembly import (
+            build_mesh_bvh,
+            evaluate_assembly_geometry,
+            evaluate_part_contact,
+            validate_manifest_parts,
+          )
+          from multiview_qa.qa.gate import GateSession
 
           presets = json.loads(Path("presets.json").read_text(encoding="utf-8"))
           assert len(presets["presets"]) == 16, f"Expected 16 presets, got {presets}"
@@ -107,6 +113,27 @@ jobs:
             laptop_doc["qa"],
           )
           assert len(asm_fail["failures"]) >= 2, f"Expected hinge & keyboard_base failures: {asm_fail}"
+
+          # Verify v0.5.4 parent ID validation & overlapping-session serialization in installed package
+          bad_laptop = json.loads(json.dumps(laptop_doc))
+          next(p for p in bad_laptop["parts"] if p["id"] == "display_lid")["parent"] = "hinge_typo"
+          chk_bad = validate_manifest_parts(bad_laptop)
+          assert not chk_bad["ok"] and "hinge_typo" in " ".join(chk_bad["errors"]), chk_bad
+
+          with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "sess.json"
+            s1 = GateSession(sp, "ci_demo", max_credits=110)
+            s2 = GateSession(sp, "ci_demo")
+            votes = [{"agent": a, "verdict": "FAIL" if a == "B" else "PASS"} for a in "ABC"]
+            s1.evaluate_and_record_phase3(
+              blind_reports=votes, reference_report={"verdict": "PASS"}, attempt_num=1,
+              credits_delta=60, task_id="A", next_attempt_estimated_credits=10,
+            )
+            r2 = s2.evaluate_and_record_phase3(
+              blind_reports=votes, reference_report={"verdict": "PASS"}, attempt_num=1,
+              credits_delta=60, task_id="B", next_attempt_estimated_credits=10,
+            )
+            assert r2["status"] == "BUDGET_EXCEEDED" and r2["credits_spent"] == 120.0, r2
 
           ins = json.loads(Path("out/inspect.json").read_text(encoding="utf-8"))
           assert ins["verdict"] in ("PASS", "WARN"), f"Unexpected inspect verdict: {ins}"

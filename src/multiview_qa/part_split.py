@@ -12,6 +12,7 @@ from typing import Any
 import yaml
 
 from multiview_qa.config import PRESETS_DIR
+from multiview_qa.qa.assembly import validate_manifest_parts
 from multiview_qa.risk import assess_risk
 
 PART_SPLIT_DIR = PRESETS_DIR / "part_split"
@@ -65,7 +66,11 @@ def load_part_split_manifest(name_or_path: str | Path) -> dict[str, Any]:
             raise FileNotFoundError(
                 f"Part-split manifest '{name_or_path}' not found (available: {list_part_split_manifests()})"
             )
-    return yaml.safe_load(text) or {}
+    doc = yaml.safe_load(text) or {}
+    check = validate_manifest_parts(doc)
+    if not check["ok"]:
+        raise ValueError(f"Invalid part-split manifest '{name_or_path}': {'; '.join(check['errors'])}")
+    return doc
 
 
 def plan_part_split(subject: str, category: str | None = None) -> dict[str, Any]:

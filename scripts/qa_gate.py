@@ -15,8 +15,10 @@ if _SRC.is_dir():
     sys.path.insert(0, str(_SRC))
 
 from multiview_qa.qa.gate import (  # noqa: E402
+    ConcurrentStateModificationError,
     CorruptedStateError,
     GateSession,
+    StateLockTimeoutError,
     evaluate_phase2_round,
     evaluate_phase3_attempt,
 )
@@ -111,8 +113,14 @@ def main(argv: list[str] | None = None) -> int:
             sess = GateSession(Path(args.state_json), args.asset_name, max_credits=max_credits)
         except CorruptedStateError as exc:
             return _emit_error("CORRUPTED_STATE", str(exc))
+        except StateLockTimeoutError as exc:
+            return _emit_error("STATE_LOCK_TIMEOUT", str(exc))
+        except ConcurrentStateModificationError as exc:
+            return _emit_error("STATE_CONFLICT", str(exc))
         except ValueError as exc:
             return _emit_error("INVALID_INPUT", str(exc))
+        except OSError as exc:
+            return _emit_error("STATE_IO_ERROR", str(exc))
 
     try:
         if args.phase == "phase2":
@@ -156,8 +164,16 @@ def main(argv: list[str] | None = None) -> int:
                     max_credits=max_credits,
                     next_attempt_estimated_credits=next_est,
                 )
+    except CorruptedStateError as exc:
+        return _emit_error("CORRUPTED_STATE", str(exc))
+    except StateLockTimeoutError as exc:
+        return _emit_error("STATE_LOCK_TIMEOUT", str(exc))
+    except ConcurrentStateModificationError as exc:
+        return _emit_error("STATE_CONFLICT", str(exc))
     except ValueError as exc:
         return _emit_error("INVALID_INPUT", str(exc))
+    except OSError as exc:
+        return _emit_error("STATE_IO_ERROR", str(exc))
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["status"] in ("PASS", "HUMAN_APPROVED") else 2

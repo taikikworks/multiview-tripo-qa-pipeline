@@ -15,25 +15,168 @@ Implements:
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import math
 import os
 import shutil
 import tempfile
+import threading
+import time
 import warnings
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from multiview_qa.validation import validate_finite_sum, validate_non_negative_number
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 DEFAULT_BLIND_AGENTS: tuple[str, ...] = ("A", "B", "C")
+DEFAULT_LOCK_TIMEOUT_SEC: float = 15.0
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
 
 
 class CorruptedStateError(ValueError):
     """Raised when an existing GateSession state file is unreadable, malformed, or missing required fields."""
+
+
+class StateLockTimeoutError(RuntimeError):
+    """Raised when an exclusive lock on a GateSession state file cannot be acquired before timeout."""
+
+
+class ConcurrentStateModificationError(RuntimeError):
+    """Raised when direct save() detects that another writer updated the state file since last load."""
+
+
+def _get_thread_lock(lock_key: str) -> threading.Lock:
+    with _THREAD_LOCKS_GUARD:
+        lk = _THREAD_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.Lock()
+            _THREAD_LOCKS[lock_key] = lk
+        return lk
+
+
+def _lock_path_for(state_path: Path) -> Path:
+    resolved = Path(state_path).resolve()
+    return resolved.with_name(resolved.name + ".lock")
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+@contextmanager
+def state_file_lock(state_path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT_SEC) -> Iterator[Path]:
+    """Cross-process + multi-thread exclusive lock on a fixed sibling `.lock` file.
+
+    Never locks the JSON target directly (so `os.replace()` works cleanly on Windows and POSIX),
+    and never unlinks the lock file on release (avoiding inode-split races across processes).
+    """
+    lock_path = _lock_path_for(state_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = str(lock_path)
+    tlock = _get_thread_lock(lock_key)
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    if not tlock.acquire(timeout=max(0.0, float(timeout))):
+        raise StateLockTimeoutError(
+            f"Timed out after {timeout:.2f}s waiting for in-process lock on '{lock_path}'"
+        )
+
+    fd: int | None = None
+    os_locked = False
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "nt":
+            # Ensure lock file has at least 1 byte for byte-range locking on Windows
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\x00")
+        sleep_s = 0.005
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os_locked = True
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StateLockTimeoutError(
+                        f"Timed out after {timeout:.2f}s acquiring OS file lock on '{lock_path}': {exc}"
+                    ) from exc
+                time.sleep(min(sleep_s, remaining))
+                sleep_s = min(0.05, sleep_s * 1.5)
+        yield lock_path
+    finally:
+        if os_locked and fd is not None:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tlock.release()
+
+
+def _atomic_write_json_bytes(path: Path, data: dict[str, Any]) -> str:
+    """Write JSON to a unique temp file in the same directory, fsync, close, and atomically replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(raw)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        # Brief retry for transient Windows sharing errors if an unlocked reader is mid-read
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return _sha256_bytes(raw)
 
 
 class GateStatus(str, Enum):
@@ -536,76 +679,153 @@ def _validate_persisted_state(loaded: Any, state_path: Path) -> dict[str, Any]:
     return validated
 
 
-class GateSession:
-    """Persistent QA gate state tracker supporting resume, audit logs, budget caps, and human overrides."""
+def _resolve_cap_pair(saved_cap: float | None, requested_cap: float | None) -> tuple[float | None, str | None]:
+    if saved_cap is None:
+        return requested_cap, None
+    if requested_cap is None:
+        return float(saved_cap), None
+    if requested_cap == float(saved_cap):
+        return float(saved_cap), None
+    stricter = min(float(saved_cap), requested_cap)
+    return stricter, (
+        f"Conflicting session max_credits (saved={saved_cap}, input={requested_cap}); "
+        f"enforcing stricter cap={stricter}"
+    )
 
-    def __init__(self, state_path: Path, asset_name: str, max_credits: float | None = None):
-        self.state_path = Path(state_path)
+
+class GateSession:
+    """Persistent QA gate state tracker with cross-process & multi-thread serialization.
+
+    Every mutating operation acquires an exclusive lock on `<state_path>.lock`, reloads and
+    validates the latest persisted state from disk, applies the transition once without
+    lowering cumulative spend or relaxing budget caps, and atomically replaces the JSON file
+    via a unique sibling temporary file.
+    """
+
+    def __init__(
+        self,
+        state_path: Path,
+        asset_name: str,
+        max_credits: float | None = None,
+        *,
+        lock_timeout: float = DEFAULT_LOCK_TIMEOUT_SEC,
+    ):
+        self.state_path = Path(state_path).resolve()
+        self.asset_name = str(asset_name)
+        self.lock_timeout = float(lock_timeout)
         self.budget_conflict_note: str | None = None
-        # Validate caller-supplied max_credits BEFORE touching or creating any file
+        self._state_fingerprint: str | None = None
+        self.data: dict[str, Any] = {}
+
+        # Validate caller-supplied max_credits BEFORE acquiring lock or touching disk
         requested_cap = validate_non_negative_number(max_credits, "max_credits", allow_none=True)
 
-        if self.state_path.is_file():
-            try:
-                loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise CorruptedStateError(
-                    f"Corrupted GateSession state file '{self.state_path}': {exc}. "
-                    "Refusing to reset credits_spent to 0."
-                ) from exc
-            # Strictly validate persisted state before any cap merge or save
-            self.data: dict[str, Any] = _validate_persisted_state(loaded, self.state_path)
+        with state_file_lock(self.state_path, timeout=self.lock_timeout):
+            if self.state_path.is_file():
+                loaded, fp = self._read_and_validate_unlocked()
+                saved_cap = loaded.get("max_credits")
+                if requested_cap is not None:
+                    if saved_cap is None:
+                        loaded["max_credits"] = requested_cap
+                        fp = _atomic_write_json_bytes(self.state_path, loaded)
+                    elif requested_cap != saved_cap:
+                        stricter = min(saved_cap, requested_cap)
+                        self.budget_conflict_note = (
+                            f"Conflicting max_credits (saved={saved_cap}, requested={requested_cap}); "
+                            f"enforcing stricter cap={stricter}"
+                        )
+                        loaded["max_credits"] = stricter
+                        fp = _atomic_write_json_bytes(self.state_path, loaded)
+                self.data = copy.deepcopy(loaded)
+                self._state_fingerprint = fp
+            else:
+                initial: dict[str, Any] = {
+                    "asset_name": self.asset_name,
+                    "created_at": utc_now(),
+                    "status": GateStatus.RETRY.value,
+                    "max_credits": requested_cap,
+                    "credits_spent": 0.0,
+                    "accounted_task_ids": [],
+                    "history": [],
+                    "human_decisions": [],
+                }
+                fp = _atomic_write_json_bytes(self.state_path, initial)
+                self.data = copy.deepcopy(initial)
+                self._state_fingerprint = fp
 
-            # Never relax an existing session budget cap; take the stricter (minimum) cap if both are set
-            saved_cap = self.data.get("max_credits")
-            if requested_cap is not None:
-                if saved_cap is None:
-                    self.data["max_credits"] = requested_cap
-                    self.save()
-                elif requested_cap != saved_cap:
-                    stricter = min(saved_cap, requested_cap)
-                    self.budget_conflict_note = (
-                        f"Conflicting max_credits (saved={saved_cap}, requested={requested_cap}); "
-                        f"enforcing stricter cap={stricter}"
-                    )
-                    self.data["max_credits"] = stricter
-                    self.save()
-        else:
-            self.data = {
-                "asset_name": asset_name,
-                "created_at": utc_now(),
-                "status": GateStatus.RETRY.value,
-                "max_credits": requested_cap,
-                "credits_spent": 0.0,
-                "accounted_task_ids": [],
-                "history": [],
-                "human_decisions": [],
-            }
-            self.save()
+    def _read_and_validate_unlocked(self) -> tuple[dict[str, Any], str]:
+        """Read and strictly validate the persisted state file. Caller MUST hold state_file_lock."""
+        try:
+            raw = self.state_path.read_bytes()
+            loaded = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise CorruptedStateError(
+                f"Corrupted GateSession state file '{self.state_path}': {exc}. "
+                "Refusing to reset credits_spent to 0."
+            ) from exc
+        validated = _validate_persisted_state(loaded, self.state_path)
+        return validated, _sha256_bytes(raw)
+
+    def _update_locked(
+        self,
+        mutate_fn: Callable[[dict[str, Any]], tuple[Any, dict[str, Any]]],
+    ) -> Any:
+        """Execute a serialized read -> validate -> compute -> atomic write transaction under lock."""
+        with state_file_lock(self.state_path, timeout=self.lock_timeout):
+            if not self.state_path.is_file():
+                raise CorruptedStateError(
+                    f"GateSession state file '{self.state_path}' no longer exists on disk."
+                )
+            latest, _ = self._read_and_validate_unlocked()
+            result, updated = mutate_fn(copy.deepcopy(latest))
+            _validate_persisted_state(updated, self.state_path)
+            fp = _atomic_write_json_bytes(self.state_path, updated)
+            self.data = copy.deepcopy(updated)
+            self._state_fingerprint = fp
+            return result
 
     def save(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        """Persist in-memory `self.data` atomically, refusing stale overwrites if another writer updated disk."""
+        validated = _validate_persisted_state(self.data, self.state_path)
+        with state_file_lock(self.state_path, timeout=self.lock_timeout):
+            if self.state_path.is_file() and self._state_fingerprint is not None:
+                disk_fp = _sha256_bytes(self.state_path.read_bytes())
+                if disk_fp != self._state_fingerprint:
+                    raise ConcurrentStateModificationError(
+                        f"GateSession state file '{self.state_path}' was modified by another writer "
+                        "since it was last loaded; refusing stale save() overwrite."
+                    )
+            fp = _atomic_write_json_bytes(self.state_path, validated)
+            self.data = copy.deepcopy(validated)
+            self._state_fingerprint = fp
+
+    def refresh(self) -> dict[str, Any]:
+        """Reload the latest validated state from disk under lock."""
+        with state_file_lock(self.state_path, timeout=self.lock_timeout):
+            latest, fp = self._read_and_validate_unlocked()
+            self.data = copy.deepcopy(latest)
+            self._state_fingerprint = fp
+            return copy.deepcopy(latest)
 
     def remaining_budget(self) -> float | None:
-        cap = self.data.get("max_credits")
+        latest = self.refresh()
+        cap = latest.get("max_credits")
         if cap is None:
             return None
-        return round(float(cap) - float(self.data["credits_spent"]), 3)
+        return round(float(cap) - float(latest["credits_spent"]), 3)
 
     def can_afford(self, estimated_credits: float | None) -> tuple[bool, str | None]:
         est = validate_non_negative_number(estimated_credits, "estimated_credits", allow_none=True)
-        cap = self.data.get("max_credits")
+        latest = self.refresh()
+        cap = latest.get("max_credits")
         if cap is None:
             return True, None
         if est is None:
             return False, f"Session budget cap ({cap}) active but task credit estimate is unavailable"
-        spent = float(self.data["credits_spent"])
+        spent = float(latest["credits_spent"])
         projected = validate_finite_sum(spent, est, "credits_spent + estimated_credits")
         if projected > float(cap):
-            rem = self.remaining_budget()
+            rem = round(float(cap) - spent, 3)
             return (
                 False,
                 f"Estimated cost ({est}) exceeds remaining session budget ({rem}; "
@@ -615,18 +835,8 @@ class GateSession:
 
     def resolve_effective_cap(self, requested_cap: float | None) -> tuple[float | None, str | None]:
         req = validate_non_negative_number(requested_cap, "max_credits", allow_none=True)
-        saved_cap = self.data.get("max_credits")
-        if saved_cap is None:
-            return req, None
-        if req is None:
-            return float(saved_cap), None
-        if req == float(saved_cap):
-            return float(saved_cap), None
-        stricter = min(float(saved_cap), req)
-        return stricter, (
-            f"Conflicting session max_credits (saved={saved_cap}, input={req}); "
-            f"enforcing stricter cap={stricter}"
-        )
+        latest = self.refresh()
+        return _resolve_cap_pair(latest.get("max_credits"), req)
 
     def evaluate_and_record_phase3(
         self,
@@ -643,8 +853,8 @@ class GateSession:
         max_credits: float | None = None,
         next_attempt_estimated_credits: float | None = None,
     ) -> dict[str, Any]:
-        """Evaluate Phase 3 against persisted session spend & budget, then persist atomically."""
-        # Validate ALL numeric inputs before mutating state or merging caps
+        """Evaluate Phase 3 against latest persisted session spend & budget, then persist atomically under lock."""
+        # Validate ALL numeric inputs BEFORE acquiring lock or mutating state
         spent_ovr = validate_non_negative_number(credits_spent_override, "credits_spent_override", allow_none=True)
         delta_val = validate_non_negative_number(credits_delta, "credits_delta", allow_none=False)
         req_cap = validate_non_negative_number(max_credits, "max_credits", allow_none=True)
@@ -653,41 +863,47 @@ class GateSession:
         )
         assert delta_val is not None
 
-        saved_spent = float(self.data["credits_spent"])
-        prior_spent = max(saved_spent, spent_ovr) if spent_ovr is not None else saved_spent
+        def _apply(latest: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            saved_spent = float(latest["credits_spent"])
+            prior_spent = max(saved_spent, spent_ovr) if spent_ovr is not None else saved_spent
+            effective_cap, conflict_msg = _resolve_cap_pair(latest.get("max_credits"), req_cap)
+            accounted = list(latest.get("accounted_task_ids", []))
 
-        effective_cap, conflict_msg = self.resolve_effective_cap(req_cap)
-        accounted = list(self.data.get("accounted_task_ids", []))
+            res = evaluate_phase3_attempt(
+                blind_reports=blind_reports,
+                reference_report=reference_report,
+                attempt_num=attempt_num,
+                max_attempts=max_attempts,
+                expected_blind_agents=expected_blind_agents,
+                expected_agents=expected_agents,
+                credits_spent=prior_spent,
+                credits_delta=delta_val,
+                task_id=task_id,
+                accounted_task_ids=accounted,
+                max_credits=effective_cap,
+                next_attempt_estimated_credits=next_est,
+            )
+            if conflict_msg:
+                res.setdefault("warnings", []).append(conflict_msg)
+            if self.budget_conflict_note:
+                res.setdefault("warnings", []).append(self.budget_conflict_note)
 
-        res = evaluate_phase3_attempt(
-            blind_reports=blind_reports,
-            reference_report=reference_report,
-            attempt_num=attempt_num,
-            max_attempts=max_attempts,
-            expected_blind_agents=expected_blind_agents,
-            expected_agents=expected_agents,
-            credits_spent=prior_spent,
-            credits_delta=delta_val,
-            task_id=task_id,
-            accounted_task_ids=accounted,
-            max_credits=effective_cap,
-            next_attempt_estimated_credits=next_est,
-        )
-        if conflict_msg:
-            res.setdefault("warnings", []).append(conflict_msg)
-        if self.budget_conflict_note:
-            res.setdefault("warnings", []).append(self.budget_conflict_note)
+            if effective_cap is not None:
+                latest["max_credits"] = effective_cap
 
-        # Persist the updated cumulative spend & task_id once even if next retry was blocked
-        if effective_cap is not None:
-            self.data["max_credits"] = effective_cap
-        self.record_evaluation(
-            res,
-            credits_delta=float(res.get("credits_delta_applied", 0.0)),
-            task_id=task_id,
-            base_spent_override=prior_spent,
-        )
-        return res
+            applied_delta = float(res.get("credits_delta_applied", 0.0))
+            tid = str(task_id).strip() if task_id is not None and str(task_id).strip() else None
+            if tid is not None and applied_delta != 0.0 and tid not in accounted:
+                accounted.append(tid)
+
+            latest["accounted_task_ids"] = accounted
+            latest["credits_spent"] = float(res["credits_spent"])
+            latest["status"] = res["status"]
+            latest["updated_at"] = utc_now()
+            latest["history"].append(res)
+            return res, latest
+
+        return self._update_locked(_apply)
 
     def record_evaluation(
         self,
@@ -697,40 +913,48 @@ class GateSession:
         task_id: str | None = None,
         base_spent_override: float | None = None,
     ) -> dict[str, Any]:
-        # Validate BEFORE mutating self.data or saving to disk
+        # Validate BEFORE acquiring lock or mutating state
         delta_val = validate_non_negative_number(credits_delta, "credits_delta", allow_none=False)
         base_ovr = validate_non_negative_number(base_spent_override, "base_spent_override", allow_none=True)
         assert delta_val is not None
 
-        accounted = self.data.setdefault("accounted_task_ids", [])
-        base_spent = base_ovr if base_ovr is not None else float(self.data["credits_spent"])
-        applied_delta, new_total, _ = compute_effective_credit_charge(
-            prior_spent=base_spent,
-            credits_delta=delta_val,
-            task_id=task_id,
-            accounted_task_ids=accounted,
-        )
-        tid = str(task_id).strip() if task_id is not None and str(task_id).strip() else None
-        if tid is not None and applied_delta != 0.0 and tid not in accounted:
-            accounted.append(tid)
+        def _apply(latest: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            accounted = list(latest.get("accounted_task_ids", []))
+            saved_spent = float(latest["credits_spent"])
+            # Never rewind cumulative spend below latest persisted spend
+            base_spent = max(saved_spent, base_ovr) if base_ovr is not None else saved_spent
+            applied_delta, new_total, _ = compute_effective_credit_charge(
+                prior_spent=base_spent,
+                credits_delta=delta_val,
+                task_id=task_id,
+                accounted_task_ids=accounted,
+            )
+            tid = str(task_id).strip() if task_id is not None and str(task_id).strip() else None
+            if tid is not None and applied_delta != 0.0 and tid not in accounted:
+                accounted.append(tid)
 
-        self.data["credits_spent"] = new_total
-        self.data["status"] = result["status"]
-        self.data["updated_at"] = utc_now()
-        self.data["history"].append(result)
-        self.save()
-        return result
+            latest["accounted_task_ids"] = accounted
+            latest["credits_spent"] = new_total
+            latest["status"] = result["status"]
+            latest["updated_at"] = utc_now()
+            latest["history"].append(result)
+            return result, latest
+
+        return self._update_locked(_apply)
 
     def record_human_decision(self, *, approved: bool, reviewer: str, note: str) -> dict[str, Any]:
         status = GateStatus.HUMAN_APPROVED if approved else GateStatus.HUMAN_REJECTED
-        entry = {
-            "status": status.value,
-            "reviewer": reviewer,
-            "note": note,
-            "decided_at": utc_now(),
-        }
-        self.data["status"] = status.value
-        self.data["updated_at"] = utc_now()
-        self.data["human_decisions"].append(entry)
-        self.save()
-        return entry
+
+        def _apply(latest: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            entry = {
+                "status": status.value,
+                "reviewer": reviewer,
+                "note": note,
+                "decided_at": utc_now(),
+            }
+            latest["status"] = status.value
+            latest["updated_at"] = utc_now()
+            latest["human_decisions"].append(entry)
+            return entry, latest
+
+        return self._update_locked(_apply)

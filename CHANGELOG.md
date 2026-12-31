@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.4] - 2027-01-01
+
+### Fixed
+- **Cross-Process & Multi-Thread `GateSession` State Serialization (`qa/gate.py`, `scripts/qa_gate.py`):**
+  - Added cross-platform exclusive locking (`state_file_lock`) on a fixed sibling `.lock` file (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX, paired with an in-process per-path thread lock; zero new runtime dependencies).
+  - Serialized `__init__`, `evaluate_and_record_phase3()`, `record_evaluation()`, and `record_human_decision()` through a single locked read -> `_validate_persisted_state()` -> compute -> unique-temp-file atomic `os.replace()` transaction so pre-opened sessions, independent processes, and concurrent threads never overwrite each other's charges, `accounted_task_ids`, history, human decisions, or stricter `max_credits`.
+  - Updated `remaining_budget()` and `can_afford()` to refresh from the latest persisted state under lock, prevented `base_spent_override` from rewinding cumulative spend, and guarded direct `save()` calls with SHA-256 fingerprint checks (`ConcurrentStateModificationError`) plus lock timeout errors (`StateLockTimeoutError` -> CLI `STATE_LOCK_TIMEOUT`, exit `2`).
+- **Exact Triangle-Mesh Surface Distance for Parent-Child Contact QA (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added pure-Python reusable `MeshBVH` + `mesh_surface_distance()` (exact triangle-triangle intersection, point-triangle, and skew edge-edge distances with best-first AABB branch-and-bound pruning; zero `bpy` dependency, built once per part).
+  - Parent-child clearance checks now judge `mesh_gap_m > max_parent_gap_m + 1e-7` instead of AABB gap alone, catching rotated/detached parts whose bounding boxes overlap (e.g. reversed laptop `display_lid` at `+16°` -> `51.2861 mm` `FAIL`; 45°-rotated boxes at `7.9 mm`/`8.0 mm` `PASS` and `8.1 mm` `FAIL`).
+  - `contacts[]` keeps `part`, `parent`, `gap_m` (now exact mesh surface distance), and `overlap_ratio`, while adding `mesh_gap_m`, `aabb_gap_m`, `max_parent_gap_m`, and `measurement_method`. Unmeasurable meshes fail explicitly instead of defaulting to `0`.
+- **Pre-Generation Parent Part ID Validation (`qa/assembly.py`, `blender/blender_assemble_parts.py`, `part_split.py`):**
+  - Added shared `validate_manifest_parts()` verifying non-empty unique part IDs and parent references before mesh generation (supporting parentless roots and child-before-parent ordering; rejecting undefined parents, duplicates, empty IDs, and self-references).
+  - Invalid parent references (e.g., `display_lid.parent: hinge_typo`) now fail before mesh creation, writing `Preview/assembly_qa_report.json` (`verdict="FAIL"`, `contacts=[]`, ungenerated outputs as `null`), emitting `@@ASSEMBLY@@`, and exiting `2` without deleting prior files. `load_part_split_manifest()` applies the exact same validation.
+
+### Added
+- Added formal regression suite `tests/test_v054_fixes.py` covering overlapping snapshots, independent OS processes, synchronized multi-thread & multi-process writes, lock timeout, direct `save()` conflict detection, 45°-rotated `7.9`/`8.0`/`8.1 mm` boxes, intersecting faces, skew edges, and parent ID validation.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` job to verify `validate_manifest_parts()` and overlapping `GateSession` serialization in both wheel and sdist installs.
+
 ## [0.5.3] - 2027-01-01
 
 ### Fixed

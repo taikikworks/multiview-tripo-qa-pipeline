@@ -29,7 +29,7 @@
 Installing from Git or a wheel bundles all 16 QA presets, 2 part-split manifests, and the synthetic benchmark directly inside the package (note: `pip install` does not unpack the repository's `examples/` folder into your current directory):
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.3"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.4"
 
 # 1. List all 16 built-in presets & 2 part-split manifests
 multiview-qa presets
@@ -95,11 +95,11 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **Session Budget, Input Validation & Blind Staging Safety (`v0.5.3`):**
-> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`, `tripo_runner`, and `GateSession` / `scripts/qa_gate.py` share strict finite non-negative numeric validation (rejecting negative numbers, `NaN`, `±inf`, and booleans before state mutation or API calls) and preserve corrupted state files byte-for-byte (`CORRUPTED_STATE`).
-> - In Phase 3 with an active budget cap (including `0`), **omitting `next_attempt_estimated_credits` or setting it to `null`** halts automatic retries (`status="BUDGET_EXCEEDED"`, `action="halt_budget_unknown_cost"`, `do_not_regenerate_asset=true`), whereas **explicit `0`** is treated as a valid zero-cost retry estimate.
-> - `stage_blind_images(source_images, staging_dir)` treats `staging_dir` strictly as a parent folder, creates an exclusive per-run `blind_<unique>` subdirectory, and rolls back even partially written files on copy failure without touching sources, sibling files, or prior runs.
-> - Part-split assembly (`blender_assemble_parts.py` + `multiview_qa.qa.assembly`) re-measures world AABBs *after* grounding and verifies optional per-part grounding (`ground_part`) and world-axis dimensions (`dimension_part`), failing with exit code `2` and per-part diagnostics in `Preview/assembly_qa_report.json`.
+> **Session State Sharing, Mesh Contact Fields & Parent Validation (`v0.5.4`):**
+> - **Shared State Locking (`GateSession`):** Concurrent threads and independent local processes sharing the same `--state-json` file are serialized via a fixed sibling `<state>.lock` file (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) plus unique-temp-file atomic `os.replace()`. Every update reloads and validates the latest state inside the lock so incurred charges, `accounted_task_ids`, history, human decisions, and stricter `max_credits` are never overwritten (locks are local-filesystem exclusive; never hold locks across external API calls; unsubmitted future spend reservation is outside scope). Direct `save()` on a stale snapshot raises `ConcurrentStateModificationError`.
+> - **Budget Validation & Omitted vs. `0`:** Gate, Runner, and `TripoProvider` reject negative numbers, `NaN`, `±inf`, and booleans before state mutation or API calls and preserve corrupted state files byte-for-byte (`CORRUPTED_STATE`). Under an active budget cap (including `0`), omitting `next_attempt_estimated_credits` or setting `null` halts retries (`BUDGET_EXCEEDED` / `halt_budget_unknown_cost`), whereas explicit `0` is a valid zero-cost estimate.
+> - **Exact Mesh Contact Distances & Parent Validation (`qa/assembly.py` + `blender_assemble_parts.py`):** In `Preview/assembly_qa_report.json` `contacts[]`, `gap_m` and `mesh_gap_m` report the exact triangle-mesh surface-to-surface minimum distance (used against `max_parent_gap_m`), while `aabb_gap_m` preserves the bounding-box distance separately alongside `measurement_method` and `overlap_ratio`. Manifest part IDs and `parent` references are validated before mesh creation (allowing parentless roots and child-before-parent ordering); undefined parents (e.g., `hinge_typo`), duplicates, empty IDs, or self-references fail with `verdict="FAIL"` and exit code `2`.
+> - **Safe Blind Staging:** `stage_blind_images()` creates an exclusive per-run `blind_<unique>` subdirectory under `staging_dir` and rolls back even partially written files on copy failure without touching sources, sibling files, or prior runs.
 
 ### 2. Render 8-View Headless QA Contact Sheet
 ```bash
