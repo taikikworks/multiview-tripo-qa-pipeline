@@ -16,16 +16,24 @@ Implements:
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
+import warnings
 from collections import Counter
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
 
+from multiview_qa.validation import validate_finite_sum, validate_non_negative_number
+
 DEFAULT_BLIND_AGENTS: tuple[str, ...] = ("A", "B", "C")
+
+
+class CorruptedStateError(ValueError):
+    """Raised when an existing GateSession state file is unreadable, malformed, or missing required fields."""
 
 
 class GateStatus(str, Enum):
@@ -76,22 +84,30 @@ def stage_blind_images(source_images: list[Path], staging_dir: Path) -> dict[str
         for idx, src in enumerate(resolved_sources, 1):
             ext = src.suffix.lower() or ".png"
             dst = run_dir / f"blind_{idx:02d}{ext}"
-            shutil.copy2(src, dst)
             created_files.append(dst)
+            shutil.copy2(src, dst)
             mapping.append({"blind_file": dst.name, "source_file": str(src)})
             staged_paths.append(str(dst))
     except Exception:
-        # Clean up ONLY files created by this aborted run; never touch sources, parent, or other runs
+        # Clean up ONLY files registered for this aborted run inside run_dir;
+        # never scan parent or run recursive deletes. Preserve original exception.
         for cf in created_files:
             try:
-                if cf.is_file():
-                    cf.unlink()
-            except OSError:
-                pass
+                cf.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                warnings.warn(
+                    f"Failed to remove partial staged file '{cf}' during rollback: {cleanup_exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         try:
             run_dir.rmdir()
-        except OSError:
-            pass
+        except OSError as cleanup_exc:
+            warnings.warn(
+                f"Failed to remove temporary staging directory '{run_dir}' during rollback: {cleanup_exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         raise
 
     return {
@@ -260,13 +276,19 @@ def compute_effective_credit_charge(
 ) -> tuple[float, float, bool]:
     """Shared credit accounting helper for both evaluation and persistence.
 
+    Validates `prior_spent` and `credits_delta` BEFORE duplicate task_id checks and
+    verifies finiteness of the accumulated total.
     Returns (applied_delta, effective_total_spent, duplicate_task_skipped).
     """
+    prior = validate_non_negative_number(prior_spent, "credits_spent", allow_none=False)
+    applied = validate_non_negative_number(credits_delta, "credits_delta", allow_none=False)
+    assert prior is not None and applied is not None
+
     tid = str(task_id).strip() if task_id is not None and str(task_id).strip() else None
     if tid is not None and tid in set(accounted_task_ids):
-        return 0.0, round(float(prior_spent), 3), True
-    applied = float(credits_delta)
-    return applied, round(float(prior_spent) + applied, 3), False
+        return 0.0, round(prior, 3), True
+    total = validate_finite_sum(prior, applied, "credits_spent + credits_delta")
+    return applied, round(total, 3), False
 
 
 def evaluate_phase2_round(
@@ -339,24 +361,29 @@ def evaluate_phase3_attempt(
     task_id: str | None = None,
     accounted_task_ids: Sequence[str] = (),
     max_credits: float | None = None,
-    next_attempt_estimated_credits: float | None = 0.0,
+    next_attempt_estimated_credits: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate Phase 3 (distinct 3-agent blind panel + 1-agent reference fidelity critic).
 
     `credits_spent` is cumulative spend PRIOR to the current charge, and `credits_delta` is the
     current attempt's newly incurred charge (skipped automatically if `task_id` is already in
     `accounted_task_ids`). `max_credits` is treated as the session total credit budget.
+    `next_attempt_estimated_credits` defaults to `None` (unknown cost), distinct from explicit `0`.
     """
+    cap = validate_non_negative_number(max_credits, "max_credits", allow_none=True)
+    next_est = validate_non_negative_number(
+        next_attempt_estimated_credits, "next_attempt_estimated_credits", allow_none=True
+    )
     applied_delta, effective_spent, dup_skipped = compute_effective_credit_charge(
         prior_spent=credits_spent,
         credits_delta=credits_delta,
         task_id=task_id,
         accounted_task_ids=accounted_task_ids,
     )
-    remaining_budget = round(float(max_credits) - effective_spent, 3) if max_credits is not None else None
+    remaining_budget = round(cap - effective_spent, 3) if cap is not None else None
 
     reasons: list[str] = []
-    if max_credits is not None and effective_spent > float(max_credits):
+    if cap is not None and effective_spent > cap:
         return {
             "phase": "phase3_tripo",
             "attempt": attempt_num,
@@ -367,10 +394,10 @@ def evaluate_phase3_attempt(
             "credits_spent": effective_spent,
             "credits_delta_applied": applied_delta,
             "duplicate_task_skipped": dup_skipped,
-            "max_credits": float(max_credits),
+            "max_credits": cap,
             "remaining_budget": remaining_budget,
-            "next_attempt_estimated_credits": next_attempt_estimated_credits,
-            "reasons": [f"Credits spent ({effective_spent}) exceeded session budget ({float(max_credits)})"],
+            "next_attempt_estimated_credits": next_est,
+            "reasons": [f"Credits spent ({effective_spent}) exceeded session budget ({cap})"],
             "evaluated_at": utc_now(),
         }
 
@@ -400,25 +427,25 @@ def evaluate_phase3_attempt(
     elif attempt_num >= max_attempts:
         status = GateStatus.ESCALATED
         action = "escalate_to_human"
-    elif max_credits is not None and next_attempt_estimated_credits is None:
+    elif cap is not None and next_est is None:
         status = GateStatus.BUDGET_EXCEEDED
         action = "halt_budget_unknown_cost"
         reasons.append(
-            f"Session budget ({float(max_credits)}) is active, but next_attempt_estimated_credits is unknown; "
+            f"Session budget ({cap}) is active, but next_attempt_estimated_credits is unknown; "
             "halting automatic paid retry."
         )
     elif (
-        max_credits is not None
-        and next_attempt_estimated_credits is not None
-        and float(next_attempt_estimated_credits) > 0.0
-        and (effective_spent + float(next_attempt_estimated_credits) > float(max_credits))
+        cap is not None
+        and next_est is not None
+        and validate_finite_sum(effective_spent, next_est, "credits_spent + next_attempt_estimated_credits") > cap
     ):
         status = GateStatus.BUDGET_EXCEEDED
         action = "halt_budget_exceeded"
-        shortfall = round((effective_spent + float(next_attempt_estimated_credits)) - float(max_credits), 3)
+        projected = validate_finite_sum(effective_spent, next_est, "credits_spent + next_attempt_estimated_credits")
+        shortfall = round(projected - cap, 3)
         reasons.append(
-            f"Next retry estimated cost ({float(next_attempt_estimated_credits)}) plus spent ({effective_spent}) "
-            f"exceeds session budget ({float(max_credits)}) by {shortfall} credits (remaining={remaining_budget})"
+            f"Next retry estimated cost ({next_est}) plus spent ({effective_spent}) "
+            f"exceeds session budget ({cap}) by {shortfall} credits (remaining={remaining_budget})"
         )
     elif panel["unanimous_pass"] and not ref_ok:
         status = GateStatus.REFERENCE_ISSUE
@@ -445,13 +472,68 @@ def evaluate_phase3_attempt(
         "credits_spent": effective_spent,
         "credits_delta_applied": applied_delta,
         "duplicate_task_skipped": dup_skipped,
-        "max_credits": float(max_credits) if max_credits is not None else None,
+        "max_credits": cap,
         "remaining_budget": remaining_budget,
-        "next_attempt_estimated_credits": next_attempt_estimated_credits,
+        "next_attempt_estimated_credits": next_est,
         "retry_targets": extract_retry_targets(all_reps),
         "reasons": reasons,
         "evaluated_at": utc_now(),
     }
+
+
+def _validate_persisted_state(loaded: Any, state_path: Path) -> dict[str, Any]:
+    """Validate an existing GateSession state file strictly without mutating or defaulting credits_spent."""
+    if not isinstance(loaded, dict):
+        raise CorruptedStateError(
+            f"Corrupted GateSession state file '{state_path}': top-level JSON is not an object."
+        )
+    if "credits_spent" not in loaded:
+        raise CorruptedStateError(
+            f"Corrupted GateSession state file '{state_path}': missing required field 'credits_spent'. "
+            "Refusing to default credits_spent to 0."
+        )
+    try:
+        saved_spent = validate_non_negative_number(loaded["credits_spent"], "state.credits_spent", allow_none=False)
+    except ValueError as exc:
+        raise CorruptedStateError(f"Corrupted GateSession state file '{state_path}': {exc}") from exc
+    assert saved_spent is not None
+
+    if "max_credits" in loaded and loaded["max_credits"] is not None:
+        try:
+            saved_cap = validate_non_negative_number(loaded["max_credits"], "state.max_credits", allow_none=True)
+        except ValueError as exc:
+            raise CorruptedStateError(f"Corrupted GateSession state file '{state_path}': {exc}") from exc
+    else:
+        saved_cap = None
+
+    if "accounted_task_ids" in loaded:
+        tids = loaded["accounted_task_ids"]
+        if not isinstance(tids, list) or not all(isinstance(x, str) for x in tids):
+            raise CorruptedStateError(
+                f"Corrupted GateSession state file '{state_path}': 'accounted_task_ids' must be a list of strings."
+            )
+
+    if "history" in loaded:
+        hist = loaded["history"]
+        if not isinstance(hist, list) or not all(isinstance(x, dict) for x in hist):
+            raise CorruptedStateError(
+                f"Corrupted GateSession state file '{state_path}': 'history' must be a list of objects."
+            )
+
+    if "human_decisions" in loaded:
+        hdec = loaded["human_decisions"]
+        if not isinstance(hdec, list) or not all(isinstance(x, dict) for x in hdec):
+            raise CorruptedStateError(
+                f"Corrupted GateSession state file '{state_path}': 'human_decisions' must be a list of objects."
+            )
+
+    validated = dict(loaded)
+    validated["credits_spent"] = saved_spent
+    validated["max_credits"] = saved_cap
+    validated.setdefault("accounted_task_ids", [])
+    validated.setdefault("history", [])
+    validated.setdefault("human_decisions", [])
+    return validated
 
 
 class GateSession:
@@ -460,33 +542,30 @@ class GateSession:
     def __init__(self, state_path: Path, asset_name: str, max_credits: float | None = None):
         self.state_path = Path(state_path)
         self.budget_conflict_note: str | None = None
+        # Validate caller-supplied max_credits BEFORE touching or creating any file
+        requested_cap = validate_non_negative_number(max_credits, "max_credits", allow_none=True)
+
         if self.state_path.is_file():
             try:
                 loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
             except Exception as exc:
-                raise ValueError(
+                raise CorruptedStateError(
                     f"Corrupted GateSession state file '{self.state_path}': {exc}. "
                     "Refusing to reset credits_spent to 0."
                 ) from exc
-            if not isinstance(loaded, dict):
-                raise ValueError(
-                    f"Corrupted GateSession state file '{self.state_path}': top-level JSON is not an object."
-                )
-            self.data: dict[str, Any] = loaded
-            self.data.setdefault("accounted_task_ids", [])
-            self.data.setdefault("history", [])
-            self.data.setdefault("human_decisions", [])
-            self.data.setdefault("credits_spent", 0.0)
+            # Strictly validate persisted state before any cap merge or save
+            self.data: dict[str, Any] = _validate_persisted_state(loaded, self.state_path)
+
             # Never relax an existing session budget cap; take the stricter (minimum) cap if both are set
             saved_cap = self.data.get("max_credits")
-            if max_credits is not None:
+            if requested_cap is not None:
                 if saved_cap is None:
-                    self.data["max_credits"] = float(max_credits)
+                    self.data["max_credits"] = requested_cap
                     self.save()
-                elif float(max_credits) != float(saved_cap):
-                    stricter = min(float(saved_cap), float(max_credits))
+                elif requested_cap != saved_cap:
+                    stricter = min(saved_cap, requested_cap)
                     self.budget_conflict_note = (
-                        f"Conflicting max_credits (saved={saved_cap}, requested={max_credits}); "
+                        f"Conflicting max_credits (saved={saved_cap}, requested={requested_cap}); "
                         f"enforcing stricter cap={stricter}"
                     )
                     self.data["max_credits"] = stricter
@@ -496,7 +575,7 @@ class GateSession:
                 "asset_name": asset_name,
                 "created_at": utc_now(),
                 "status": GateStatus.RETRY.value,
-                "max_credits": float(max_credits) if max_credits is not None else None,
+                "max_credits": requested_cap,
                 "credits_spent": 0.0,
                 "accounted_task_ids": [],
                 "history": [],
@@ -514,35 +593,38 @@ class GateSession:
         cap = self.data.get("max_credits")
         if cap is None:
             return None
-        return round(float(cap) - float(self.data.get("credits_spent", 0.0)), 3)
+        return round(float(cap) - float(self.data["credits_spent"]), 3)
 
     def can_afford(self, estimated_credits: float | None) -> tuple[bool, str | None]:
+        est = validate_non_negative_number(estimated_credits, "estimated_credits", allow_none=True)
         cap = self.data.get("max_credits")
         if cap is None:
             return True, None
-        if estimated_credits is None:
+        if est is None:
             return False, f"Session budget cap ({cap}) active but task credit estimate is unavailable"
-        rem = self.remaining_budget()
-        assert rem is not None
-        if float(estimated_credits) > rem:
+        spent = float(self.data["credits_spent"])
+        projected = validate_finite_sum(spent, est, "credits_spent + estimated_credits")
+        if projected > float(cap):
+            rem = self.remaining_budget()
             return (
                 False,
-                f"Estimated cost ({estimated_credits}) exceeds remaining session budget ({rem}; "
-                f"spent={self.data.get('credits_spent', 0.0)}, max_credits={cap})",
+                f"Estimated cost ({est}) exceeds remaining session budget ({rem}; "
+                f"spent={spent}, max_credits={cap})",
             )
         return True, None
 
     def resolve_effective_cap(self, requested_cap: float | None) -> tuple[float | None, str | None]:
+        req = validate_non_negative_number(requested_cap, "max_credits", allow_none=True)
         saved_cap = self.data.get("max_credits")
         if saved_cap is None:
-            return (float(requested_cap) if requested_cap is not None else None), None
-        if requested_cap is None:
+            return req, None
+        if req is None:
             return float(saved_cap), None
-        if float(requested_cap) == float(saved_cap):
+        if req == float(saved_cap):
             return float(saved_cap), None
-        stricter = min(float(saved_cap), float(requested_cap))
+        stricter = min(float(saved_cap), req)
         return stricter, (
-            f"Conflicting session max_credits (saved={saved_cap}, input={requested_cap}); "
+            f"Conflicting session max_credits (saved={saved_cap}, input={req}); "
             f"enforcing stricter cap={stricter}"
         )
 
@@ -559,16 +641,22 @@ class GateSession:
         credits_delta: float = 0.0,
         task_id: str | None = None,
         max_credits: float | None = None,
-        next_attempt_estimated_credits: float | None = 0.0,
+        next_attempt_estimated_credits: float | None = None,
     ) -> dict[str, Any]:
         """Evaluate Phase 3 against persisted session spend & budget, then persist atomically."""
-        saved_spent = float(self.data.get("credits_spent", 0.0))
-        prior_spent = saved_spent
-        if credits_spent_override is not None:
-            # Never allow an input payload to lower already-recorded cumulative spend
-            prior_spent = max(saved_spent, float(credits_spent_override))
+        # Validate ALL numeric inputs before mutating state or merging caps
+        spent_ovr = validate_non_negative_number(credits_spent_override, "credits_spent_override", allow_none=True)
+        delta_val = validate_non_negative_number(credits_delta, "credits_delta", allow_none=False)
+        req_cap = validate_non_negative_number(max_credits, "max_credits", allow_none=True)
+        next_est = validate_non_negative_number(
+            next_attempt_estimated_credits, "next_attempt_estimated_credits", allow_none=True
+        )
+        assert delta_val is not None
 
-        effective_cap, conflict_msg = self.resolve_effective_cap(max_credits)
+        saved_spent = float(self.data["credits_spent"])
+        prior_spent = max(saved_spent, spent_ovr) if spent_ovr is not None else saved_spent
+
+        effective_cap, conflict_msg = self.resolve_effective_cap(req_cap)
         accounted = list(self.data.get("accounted_task_ids", []))
 
         res = evaluate_phase3_attempt(
@@ -579,11 +667,11 @@ class GateSession:
             expected_blind_agents=expected_blind_agents,
             expected_agents=expected_agents,
             credits_spent=prior_spent,
-            credits_delta=credits_delta,
+            credits_delta=delta_val,
             task_id=task_id,
             accounted_task_ids=accounted,
             max_credits=effective_cap,
-            next_attempt_estimated_credits=next_attempt_estimated_credits,
+            next_attempt_estimated_credits=next_est,
         )
         if conflict_msg:
             res.setdefault("warnings", []).append(conflict_msg)
@@ -609,15 +697,16 @@ class GateSession:
         task_id: str | None = None,
         base_spent_override: float | None = None,
     ) -> dict[str, Any]:
+        # Validate BEFORE mutating self.data or saving to disk
+        delta_val = validate_non_negative_number(credits_delta, "credits_delta", allow_none=False)
+        base_ovr = validate_non_negative_number(base_spent_override, "base_spent_override", allow_none=True)
+        assert delta_val is not None
+
         accounted = self.data.setdefault("accounted_task_ids", [])
-        base_spent = (
-            float(base_spent_override)
-            if base_spent_override is not None
-            else float(self.data.get("credits_spent", 0.0))
-        )
+        base_spent = base_ovr if base_ovr is not None else float(self.data["credits_spent"])
         applied_delta, new_total, _ = compute_effective_credit_charge(
             prior_spent=base_spent,
-            credits_delta=credits_delta,
+            credits_delta=delta_val,
             task_id=task_id,
             accounted_task_ids=accounted,
         )

@@ -32,6 +32,8 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from PIL import Image
 
+from multiview_qa.validation import validate_finite_sum, validate_non_negative_number
+
 BASE_URL = "https://api.tripo3d.ai/v2/openapi"
 DEFAULT_MODEL_FALLBACKS = ["v3.1-20260211", "v3.0-20250812", "v2.5-20250123", None]
 VIEW_SLOTS = [
@@ -291,8 +293,10 @@ def estimate_task_credits(
         "pbr": bool(texture and pbr),
     }
     if official_quote is not None:
+        quote_val = validate_non_negative_number(official_quote, "official_quote", allow_none=False)
+        assert quote_val is not None
         return {
-            "estimated_credits": float(official_quote),
+            "estimated_credits": quote_val,
             "reliable": True,
             "source": "official_quote",
             "basis": "Pre-submit official API quote",
@@ -360,32 +364,47 @@ def check_credit_budget(
     session_spent: float = 0.0,
     credits_before: float | None = None,
 ) -> tuple[bool, str | None]:
-    """Unified fail-safe credit budget check shared across --dry-run, main(), and candidate fallback."""
-    est = estimate.get("estimated_credits")
-    reliable = bool(estimate.get("reliable")) and isinstance(est, (int, float))
-    has_cap = max_credits is not None or session_budget is not None
+    """Unified fail-safe credit budget check shared across --dry-run, main(), and candidate fallback.
+
+    Validates all budget/spend/estimate inputs first and raises ValueError on negative, NaN,
+    infinite, boolean, or non-numeric values.
+    """
+    if not isinstance(estimate, dict):
+        raise ValueError(f"Invalid value for 'estimate': expected dict, got {type(estimate).__name__}")
+
+    cap = validate_non_negative_number(max_credits, "max_credits", allow_none=True)
+    sess_budget = validate_non_negative_number(session_budget, "session_budget", allow_none=True)
+    sess_spent = validate_non_negative_number(session_spent, "session_spent", allow_none=False)
+    bal_before = validate_non_negative_number(credits_before, "credits_before", allow_none=True)
+    assert sess_spent is not None
+
+    est_raw = estimate.get("estimated_credits")
+    est_val = validate_non_negative_number(est_raw, "estimated_credits", allow_none=True)
+    reliable = bool(estimate.get("reliable")) and (est_val is not None)
+    has_cap = (cap is not None) or (sess_budget is not None)
 
     if has_cap and not reliable:
         return (
             False,
-            f"Budget cap is active (max_credits={max_credits}, session_budget={session_budget}) "
+            f"Budget cap is active (max_credits={cap}, session_budget={sess_budget}) "
             f"but no reliable credit estimate is available: {estimate.get('basis')}",
         )
 
     if reliable:
-        est_f = float(est)
-        if max_credits is not None and est_f > max_credits:
-            return False, f"Estimated credits ({est_f}) exceeds single-task --max-credits ({max_credits})"
-        if session_budget is not None:
-            remaining = round(float(session_budget) - float(session_spent), 3)
-            if est_f > remaining:
+        assert est_val is not None
+        if cap is not None and est_val > cap:
+            return False, f"Estimated credits ({est_val}) exceeds single-task --max-credits ({cap})"
+        if sess_budget is not None:
+            projected = validate_finite_sum(sess_spent, est_val, "session_spent + estimated_credits")
+            remaining = round(sess_budget - sess_spent, 3)
+            if projected > sess_budget:
                 return (
                     False,
-                    f"Estimated credits ({est_f}) exceeds remaining session budget ({remaining}; "
-                    f"spent={session_spent}, session_budget={session_budget})",
+                    f"Estimated credits ({est_val}) exceeds remaining session budget ({remaining}; "
+                    f"spent={sess_spent}, session_budget={sess_budget})",
                 )
-        if credits_before is not None and credits_before < est_f:
-            return False, f"Account balance ({credits_before}) is below estimated credits ({est_f})"
+        if bal_before is not None and bal_before < est_val:
+            return False, f"Account balance ({bal_before}) is below estimated credits ({est_val})"
 
     return True, None
 
@@ -461,8 +480,10 @@ def extract_balance_number(data: dict[str, Any]) -> float | None:
     if isinstance(d, dict):
         for key in ("balance", "credits", "available"):
             val = d.get(key)
-            if isinstance(val, (int, float)):
-                return float(val)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if fval == fval and abs(fval) != float("inf"):
+                    return fval
     return None
 
 
@@ -513,7 +534,12 @@ def submit_task(
     auto_mode = not args.model or args.model.lower() == "auto"
     last_err: Any = None
     session_budget = getattr(args, "session_budget", None)
-    session_spent = float(getattr(args, "session_spent", 0.0) or 0.0)
+    raw_spent = getattr(args, "session_spent", 0.0)
+    session_spent = 0.0 if raw_spent is None else raw_spent
+    # Validate budget parameters up front before any model loop or state write
+    validate_non_negative_number(getattr(args, "max_credits", None), "max_credits", allow_none=True)
+    validate_non_negative_number(session_budget, "session_budget", allow_none=True)
+    validate_non_negative_number(session_spent, "session_spent", allow_none=False)
 
     for idx, mv in enumerate(models):
         est = estimate_task_credits(
@@ -846,6 +872,19 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     summary: dict[str, Any] = {"status": "init", "started_at": utc_now()}
 
+    # 0. Validate numeric budget/spend flags up front (rejects negative, NaN, +/-inf, bool, non-numeric)
+    try:
+        args.max_credits = validate_non_negative_number(args.max_credits, "max_credits", allow_none=True)
+        args.session_budget = validate_non_negative_number(args.session_budget, "session_budget", allow_none=True)
+        validated_spent = validate_non_negative_number(args.session_spent, "session_spent", allow_none=False)
+        assert validated_spent is not None
+        args.session_spent = validated_spent
+    except ValueError as exc:
+        log_event("ERROR", "invalid_budget_input", error=str(exc))
+        summary.update({"status": "invalid_input", "error": str(exc)})
+        write_summary(args, summary)
+        return 2
+
     # 1. --balance-only works without --input-dir or --out-glb
     if args.balance_only:
         api_key = os.environ.get("TRIPO_API_KEY", "").strip()
@@ -1092,6 +1131,11 @@ def main(argv: list[str] | None = None) -> int:
         state["input_views"] = validation["views"]
         try:
             tid, _ = submit_task(api_key, files_payload, args, state_path, state, credits_before=credits_before)
+        except ValueError as exc:
+            log_event("ERROR", "invalid_budget_input", error=str(exc))
+            summary.update({"status": "invalid_input", "error": str(exc), "state_file": str(state_path)})
+            write_summary(args, summary)
+            return 2
         except BudgetExceededError as exc:
             log_event("ERROR", "budget_cap_exceeded", reason=str(exc))
             summary.update({"status": "budget_exceeded", "error": str(exc), "state_file": str(state_path)})

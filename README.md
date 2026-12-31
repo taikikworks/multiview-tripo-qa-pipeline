@@ -29,7 +29,7 @@
 Installing from Git or a wheel bundles all 16 QA presets, 2 part-split manifests, and the synthetic benchmark directly inside the package (note: `pip install` does not unpack the repository's `examples/` folder into your current directory):
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.2"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.3"
 
 # 1. List all 16 built-in presets & 2 part-split manifests
 multiview-qa presets
@@ -38,7 +38,8 @@ multiview-qa presets
 multiview-qa inspect path/to/your_model.glb --preset unity --html-out out/report.html
 
 # 3. Check pre-generation Image-to-3D risk & get a ready-to-run part-split Blender command
-#    (returns both `assembly_argv` and `assembly_command` pointing to packaged absolute paths)
+#    (returns both `assembly_argv` and `assembly_command` pointing to packaged absolute paths;
+#     laptop_assembly.yaml enforces per-part grounding for `keyboard_base` and world-axis dimensions for `hinge`)
 multiview-qa risk "fictional 14-inch laptop"
 multiview-qa plan-parts "fictional 14-inch laptop"
 
@@ -94,9 +95,11 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **Session Budget & Blind Staging Safety (`v0.5.2`):**
-> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`, `tripo_runner`, and `GateSession` / `scripts/qa_gate.py` share consistent budget accounting: `credits_spent` tracks prior cumulative spend, `credits_delta` + `task_id` adds the current attempt's charge once (deduplicated by `task_id`), and automatic paid retries halt with `BUDGET_EXCEEDED` (`do_not_regenerate_asset=true`) whenever `effective_spent + next_attempt_estimated_credits > session_budget`.
-> - `stage_blind_images(source_images, staging_dir)` treats `staging_dir` strictly as a parent folder and creates an exclusive per-run `blind_<unique>` subdirectory—existing files, prior runs, and source images are never deleted or overwritten.
+> **Session Budget, Input Validation & Blind Staging Safety (`v0.5.3`):**
+> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`, `tripo_runner`, and `GateSession` / `scripts/qa_gate.py` share strict finite non-negative numeric validation (rejecting negative numbers, `NaN`, `±inf`, and booleans before state mutation or API calls) and preserve corrupted state files byte-for-byte (`CORRUPTED_STATE`).
+> - In Phase 3 with an active budget cap (including `0`), **omitting `next_attempt_estimated_credits` or setting it to `null`** halts automatic retries (`status="BUDGET_EXCEEDED"`, `action="halt_budget_unknown_cost"`, `do_not_regenerate_asset=true`), whereas **explicit `0`** is treated as a valid zero-cost retry estimate.
+> - `stage_blind_images(source_images, staging_dir)` treats `staging_dir` strictly as a parent folder, creates an exclusive per-run `blind_<unique>` subdirectory, and rolls back even partially written files on copy failure without touching sources, sibling files, or prior runs.
+> - Part-split assembly (`blender_assemble_parts.py` + `multiview_qa.qa.assembly`) re-measures world AABBs *after* grounding and verifies optional per-part grounding (`ground_part`) and world-axis dimensions (`dimension_part`), failing with exit code `2` and per-part diagnostics in `Preview/assembly_qa_report.json`.
 
 ### 2. Render 8-View Headless QA Contact Sheet
 ```bash

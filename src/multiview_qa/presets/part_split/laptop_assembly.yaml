@@ -5,6 +5,11 @@ qa:
   max_parent_gap_m: 0.008
   max_part_overlap_ratio: 0.35
   max_z_min_abs_m: 0.01
+  ground_part: keyboard_base
+  ground_tolerance_m: 0.001
+  dimension_part: hinge
+  expected_world_size_m: [0.220, 0.010, 0.010]
+  size_tolerance_m: 0.001
 parts:
   - id: keyboard_base
     parent: null
@@ -20,8 +25,8 @@ parts:
   - id: hinge
     parent: keyboard_base
     generator: procedural_cylinder
-    size_m: [0.220, 0.010, 0.010]
-    location_m: [0.0, 0.106, 0.013]
+    size_m: [0.010, 0.010, 0.220]
+    location_m: [0.0, 0.103, 0.014]
     rotation_deg: [0.0, 90.0, 0.0]
     material:
       base_color: [0.20, 0.21, 0.23]

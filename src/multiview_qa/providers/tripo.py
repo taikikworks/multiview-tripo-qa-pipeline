@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from multiview_qa.providers.base import GenerationResult, MeshProvider
+from multiview_qa.validation import validate_non_negative_number
 
 
 class TripoProvider(MeshProvider):
@@ -18,6 +19,16 @@ class TripoProvider(MeshProvider):
         return True
 
     def generate(self, input_dir: Path, out_path: Path, **options: Any) -> GenerationResult:
+        # Validate numeric budget/spend options BEFORE spawning runner or any network/upload call
+        validated_numeric: dict[str, float | None] = {}
+        for key in ("max_credits", "session_budget", "session_spent"):
+            if key in options:
+                raw_val = options[key]
+                allow_none = key != "session_spent" or raw_val is None
+                validated_numeric[key] = validate_non_negative_number(raw_val, key, allow_none=allow_none)
+            else:
+                validated_numeric[key] = None
+
         summary_p = Path(out_path).with_suffix(".summary.json")
         cmd = [
             sys.executable,
@@ -48,6 +59,12 @@ class TripoProvider(MeshProvider):
             ("max_credits", "--max-credits"),
             ("session_budget", "--session-budget"),
             ("session_spent", "--session-spent"),
+        ):
+            val = validated_numeric[key]
+            if val is not None:
+                cmd.extend([flag, str(val)])
+
+        for key, flag in (
             ("model", "--model"),
             ("geometry_quality", "--geometry-quality"),
             ("texture_quality", "--texture-quality"),
@@ -62,6 +79,8 @@ class TripoProvider(MeshProvider):
         if summary_p.is_file():
             meta = json.loads(summary_p.read_text(encoding="utf-8"))
         if proc.returncode != 0:
+            if meta.get("status") == "invalid_input":
+                raise ValueError(f"TripoProvider invalid input (rc={proc.returncode}): {meta.get('error')}")
             if meta.get("status") == "budget_exceeded" or proc.returncode == 3:
                 raise RuntimeError(
                     f"TripoProvider budget exceeded (rc={proc.returncode}, status={meta.get('status')}, "

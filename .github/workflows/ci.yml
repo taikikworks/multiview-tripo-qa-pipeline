@@ -84,11 +84,29 @@ jobs:
             "$VENV/bin/python" - <<'PY'
           import json, re
           from pathlib import Path
+          from multiview_qa.part_split import load_part_split_manifest
           from multiview_qa.providers import get_provider
+          from multiview_qa.qa.assembly import evaluate_assembly_geometry
 
           presets = json.loads(Path("presets.json").read_text(encoding="utf-8"))
           assert len(presets["presets"]) == 16, f"Expected 16 presets, got {presets}"
           assert len(presets["part_split_manifests"]) == 2, f"Expected 2 part-split manifests, got {presets}"
+
+          laptop_doc = load_part_split_manifest("laptop_assembly")
+          hinge_spec = next(p for p in laptop_doc["parts"] if p["id"] == "hinge")
+          assert hinge_spec["size_m"] == [0.010, 0.010, 0.220], hinge_spec
+          assert hinge_spec["location_m"] == [0.0, 0.103, 0.014], hinge_spec
+          assert laptop_doc["qa"]["ground_part"] == "keyboard_base", laptop_doc["qa"]
+          assert laptop_doc["qa"]["dimension_part"] == "hinge", laptop_doc["qa"]
+          assert laptop_doc["qa"]["expected_world_size_m"] == [0.220, 0.010, 0.010], laptop_doc["qa"]
+          asm_fail = evaluate_assembly_geometry(
+            {
+              "keyboard_base": ((-0.156, -0.110, 0.097), (0.156, 0.110, 0.109)),
+              "hinge": ((-0.005, 0.101, 0.0), (0.005, 0.111, 0.220)),
+            },
+            laptop_doc["qa"],
+          )
+          assert len(asm_fail["failures"]) >= 2, f"Expected hinge & keyboard_base failures: {asm_fail}"
 
           ins = json.loads(Path("out/inspect.json").read_text(encoding="utf-8"))
           assert ins["verdict"] in ("PASS", "WARN"), f"Unexpected inspect verdict: {ins}"
@@ -139,6 +157,19 @@ jobs:
             raise AssertionError("Expected RuntimeError when session budget exceeded")
           except RuntimeError:
             pass
+          for bad_spent in (-10.0, float("nan"), True):
+            try:
+              prov.generate(
+                Path("examples/sample_views"),
+                Path("out/provider_bad.glb"),
+                dry_run=True,
+                strict_views=True,
+                session_budget=55,
+                session_spent=bad_spent,
+              )
+              raise AssertionError(f"Expected ValueError for invalid session_spent={bad_spent!r}")
+            except ValueError:
+              pass
           print("ALL OUT-OF-TREE ASSERTIONS PASSED!")
           PY
             cd "$REPO_DIR"

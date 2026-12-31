@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import struct
@@ -31,6 +32,20 @@ try:
     import yaml
 except ImportError:
     yaml = None
+
+
+def _load_evaluate_assembly_geometry():
+    """Load pure-Python assembly QA helper directly so Blender's embedded Python needs no extra sys.path."""
+    helper_path = Path(__file__).resolve().parent.parent / "qa" / "assembly.py"
+    spec = importlib.util.spec_from_file_location("_multiview_qa_assembly", helper_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load assembly QA helper from {helper_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.evaluate_assembly_geometry
+
+
+evaluate_assembly_geometry = _load_evaluate_assembly_geometry()
 
 
 def parse_args() -> argparse.Namespace:
@@ -328,7 +343,6 @@ def main() -> int:
     qa_cfg = manifest.get("qa", {})
     max_gap_m = float(qa_cfg.get("max_parent_gap_m", 0.01))
     max_ov_ratio = float(qa_cfg.get("max_part_overlap_ratio", 0.35))
-    max_z_abs = float(qa_cfg.get("max_z_min_abs_m", 0.015))
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     parts_by_id: dict[str, bpy.types.Object] = {}
@@ -366,16 +380,26 @@ def main() -> int:
         if ov > max_ov_ratio:
             warnings.append(f"high_overlap:{pid}->{parent_id} overlap_ratio={ov:.3f} > {max_ov_ratio}")
 
-    # Ground entire assembly cleanly to Z_min = 0.000m
+    # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs from actual meshes
     all_mins = [a[0] for a in aabbs.values()]
-    all_maxs = [a[1] for a in aabbs.values()]
-    g_min = Vector((min(v.x for v in all_mins), min(v.y for v in all_mins), min(v.z for v in all_mins)))
-    g_max = Vector((max(v.x for v in all_maxs), max(v.y for v in all_maxs), max(v.z for v in all_maxs)))
-    if abs(g_min.z) > 1e-6:
+    pre_z_min = min(v.z for v in all_mins)
+    if abs(pre_z_min) > 1e-6:
         for ob in parts_by_id.values():
-            ob.data.transform(Matrix.Translation((0.0, 0.0, -g_min.z)))
-        g_max.z -= g_min.z
-        g_min.z = 0.0
+            ob.data.transform(Matrix.Translation((0.0, 0.0, -pre_z_min)))
+    bpy.context.view_layer.update()
+
+    post_aabbs: dict[str, tuple[Vector, Vector]] = {pid: world_aabb(ob) for pid, ob in parts_by_id.items()}
+    post_mins = [a[0] for a in post_aabbs.values()]
+    post_maxs = [a[1] for a in post_aabbs.values()]
+    g_min = Vector((min(v.x for v in post_mins), min(v.y for v in post_mins), min(v.z for v in post_mins)))
+    g_max = Vector((max(v.x for v in post_maxs), max(v.y for v in post_maxs), max(v.z for v in post_maxs)))
+
+    post_aabbs_tuples = {
+        pid: ((a_min.x, a_min.y, a_min.z), (a_max.x, a_max.y, a_max.z))
+        for pid, (a_min, a_max) in post_aabbs.items()
+    }
+    geom_qa = evaluate_assembly_geometry(post_aabbs_tuples, qa_cfg)
+    failures.extend(geom_qa["failures"])
 
     # Export assembled GLB & Static FBX
     bpy.ops.object.select_all(action="DESELECT")
@@ -447,9 +471,6 @@ def main() -> int:
     preview_sheet = preview_dir / "assembly_4view.png"
     save_grid(tiles, preview_sheet, cols=2, rows=2)
 
-    if abs(g_min.z) > max_z_abs:
-        failures.append(f"ground_contact: z_min={g_min.z:.5f}m")
-
     verdict = "FAIL" if failures else ("WARN" if warnings else "PASS")
     report = {
         "verdict": verdict,
@@ -457,8 +478,10 @@ def main() -> int:
         "manifest": str(manifest_path),
         "part_count": len(parts_by_id),
         "total_triangles": total_tris,
-        "dimensions_m": [round(dims.x, 5), round(dims.y, 5), round(dims.z, 5)],
-        "z_min_m": round(g_min.z, 6),
+        "dimensions_m": geom_qa["dimensions_m"],
+        "z_min_m": geom_qa["z_min_m"],
+        "parts": geom_qa["parts"],
+        "part_qa_checks": geom_qa["checks"],
         "contacts": contacts,
         "outputs": {
             "glb": str(glb_out),

@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.2"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.3"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -36,7 +36,8 @@ multiview-qa presets
 multiview-qa inspect path/to/your_model.glb --preset unity --html-out out/report.html
 
 # 3. 課金前に失敗リスクとパーツ分割案を判定
-#    （通常インストール後も任意ディレクトリから実行できる絶対パスの `assembly_argv` / `assembly_command` を返します）
+#    （通常インストール後も任意ディレクトリから実行できる絶対パスの `assembly_argv` / `assembly_command` を返します。
+#      `laptop_assembly.yaml` では本体 `keyboard_base` の接地検査と `hinge` のワールド寸法検査を自動実行します）
 multiview-qa risk "fictional 14-inch laptop"
 multiview-qa plan-parts "fictional 14-inch laptop"
 
@@ -92,9 +93,11 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **セッション予算とブラインド作業フォルダの保護 (`v0.5.2`):**
-> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`・Runner・`GateSession` / `scripts/qa_gate.py` は共通の予算ルールを参照します。`credits_spent` は今回分を含める前の累計、`credits_delta`＋`task_id` は今回の新規消費（同一 `task_id` は二重計上せずスキップ）として扱い、`今回分を含む累計 + 次回見積 > 総予算` の場合は `BUDGET_EXCEEDED`（`do_not_regenerate_asset=true`）で有料再生成を停止します。
-> - `stage_blind_images(source_images, staging_dir)` は `staging_dir` を親ディレクトリとして扱い、実行ごとに排他的な `blind_<unique>` サブディレクトリを作成します。既存ファイルや過去実行・元画像を削除・上書きしません。
+> **セッション予算・入力検証・接地検査とブラインド作業フォルダ保護 (`v0.5.3`):**
+> - `TripoProvider.generate(..., session_budget=..., session_spent=...)`・Runner・`GateSession` / `scripts/qa_gate.py` は共通の有限非負数値検証を行い、負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否します。既存の state ファイルで累計消費（`credits_spent`）が欠損・破損している場合は `CORRUPTED_STATE`（終了コード `2`）で停止し、原本ファイルを 1 バイトも書き換えません。
+> - Phase 3 で予算上限（`0` を含む）が有効なとき、**`next_attempt_estimated_credits` の省略および `null`** は「次回費用不明」として自動再生成を停止（`BUDGET_EXCEEDED` / `action="halt_budget_unknown_cost"` / `do_not_regenerate_asset=true`）します。一方、**明示的な `0`** は有効な 0 クレジット見積として区別して扱います。
+> - `stage_blind_images(source_images, staging_dir)` は `staging_dir` 配下に実行ごとの専用 `blind_<unique>` サブディレクトリを作成し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
+> - パーツ分割組み立て（`blender_assemble_parts.py` + `multiview_qa.qa.assembly`）は全体の接地補正後に各部品のワールド AABB を再計算し、`ground_part`（本体底面の接地）および `dimension_part`（ヒンジ等のワールド寸法）を部品単位で検査します。許容差超過や指定部品欠損時は原因付きで `FAIL`（終了コード `2`）を返し、`Preview/assembly_qa_report.json` に部品別実測値を記録します。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影
 ```bash

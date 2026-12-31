@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.3] - 2027-01-01
+
+### Fixed
+- **Laptop Hinge Orientation & Per-Part Assembly Ground/Dimension QA (`laptop_assembly.yaml`, `qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Fixed `laptop_assembly.yaml` `hinge` local dimensions (`[0.010, 0.010, 0.220]`) and placement (`[0.0, 0.103, 0.014]`, keeping `rotation_deg: [0.0, 90.0, 0.0]`) so the hinge spans horizontally (`220 x 10 x 10 mm`) and `keyboard_base` rests cleanly on the ground plane (`Z=0`) in both GLB and FBX exports (`5` parts, `332` triangles, `0` warnings).
+  - Added per-part assembly QA rules (`ground_part`, `ground_tolerance_m`, `dimension_part`, `expected_world_size_m`, `size_tolerance_m`) evaluated by pure-Python `multiview_qa.qa.assembly.evaluate_assembly_geometry()` on freshly recomputed post-grounding `world_aabb()` bounds (never reusing pre-grounding AABBs or manually zeroed `g_min.z`, and never rounding before comparison).
+  - Enriched `Preview/assembly_qa_report.json` with per-part `parts` metrics (`z_min_m`, `z_max_m`, `world_size_m`) and `part_qa_checks`; missing or out-of-tolerance target parts fail with explicit part names, measured vs. expected values, and exit code `2`. Unconfigured manifests (such as `weapon_assembly.yaml`) remain unaffected.
+- **Unified Budget Input Validation, Omitted vs. Explicit `0` Distinction & Corrupted State Protection (`validation.py`, `qa/gate.py`, `scripts/qa_gate.py`, `providers/tripo_runner.py`, `providers/tripo.py`):**
+  - Unified `next_attempt_estimated_credits` default to `None` across `scripts/qa_gate.py`, `evaluate_phase3_attempt()`, and `GateSession.evaluate_and_record_phase3()`. When a budget cap (including `0`) is active, omitted or `null` next-attempt estimates halt retries with `status="BUDGET_EXCEEDED"`, `action="halt_budget_unknown_cost"`, `do_not_regenerate_asset=true`, while explicit `0` remains a valid zero-cost estimate.
+  - Added shared `validate_non_negative_number()` / `validate_finite_sum()` rejecting negative numbers, `NaN`, `±inf`, booleans (before `float()` coercion), and non-numeric values across Gate, Runner, and `TripoProvider` *before* any calculation, duplicate `task_id` short-circuit, state mutation/creation, upload, or `POST /task`.
+  - Removed `setdefault("credits_spent", 0.0)` on existing `GateSession` state files; missing/invalid `credits_spent`, invalid `max_credits`, or mistyped `accounted_task_ids`/`history`/`human_decisions` raise `CorruptedStateError` (`status="CORRUPTED_STATE"`, exit `2`) while leaving the state file byte-for-byte untouched.
+- **Partial Copy Failure Rollback (`qa/gate.py`):**
+  - `stage_blind_images()` now registers each destination path inside the exclusive per-run `blind_*` directory *before* calling `shutil.copy2()`, appends to return mappings only after copy success, and removes partial files (`unlink(missing_ok=True)`) plus the empty run directory (`rmdir()`) on failure without touching source files, sibling files, or prior runs. Cleanup errors emit `RuntimeWarning` while preserving the original copy exception.
+
+### Added
+- Added `src/multiview_qa/qa/assembly.py` and `src/multiview_qa/validation.py` (stdlib-only, zero `bpy` dependency).
+- Added formal regression suite `tests/test_v053_fixes.py` covering laptop/weapon manifests, per-part grounding & dimension QA edge cases, omitted/`null`/`0`/invalid/corrupted-state budget paths across Gate/Runner/Provider, and partial-write copy failure cleanup.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` verification for wheel and sdist installs to assert updated laptop manifest QA fields, `evaluate_assembly_geometry()` failure detection, and `TripoProvider` invalid-input rejection.
+
 ## [0.5.2] - 2026-12-31
 
 ### Fixed
