@@ -2,11 +2,15 @@
 .env
 *.local
 
-# Python caches
+# Python caches & packaging
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
 
 # Blender temporary / heavy binary working files
 *.blend
@@ -17,7 +21,10 @@ optix7cache.db*
 tripo_assets/
 _blind_review/
 _tmp_qa/
+out/
 *.glb
 *.fbx
+*.part
+!examples/*.glb
 !showcase/**/*.png
 !showcase/**/*.jpg

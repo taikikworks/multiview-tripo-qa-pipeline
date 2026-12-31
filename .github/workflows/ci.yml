@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run unit & integration tests
+        run: pytest -v
+      - name: Syntax check Blender scripts
+        run: |
+          python -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for p in pathlib.Path('scripts').glob('*.py')]"
+      - name: Verify offline CLI examples (no API key required)
+        run: |
+          multiview-qa presets
+          multiview-qa risk "fictional 14-inch laptop"
+          multiview-qa check-views examples/sample_views --preset humanoid
+          multiview-qa inspect examples/sample_asset.glb --preset unity --html-out /tmp/ci_report.html
+          python scripts/tripo_multiview_runner.py --dry-run --input-dir examples/sample_views --out-glb /tmp/ci_dry.glb --strict-views

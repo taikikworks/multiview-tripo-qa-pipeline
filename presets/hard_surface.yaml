@@ -1,0 +1,25 @@
+name: hard_surface
+category: hard_surface
+views: 6
+target_tris: 45000
+texture_resolution: 2048
+normal_format: opengl
+geometry:
+  bilateral_symmetry: false
+  allow_open_boundaries: true
+  expected_ground_contacts: 1
+qa:
+  max_height_drift_pct: 1.5
+  max_ground_drift_pct: 1.0
+  min_mirror_iou: 0.0
+  min_bg_white_ratio: 0.96
+  max_non_manifold_ratio: 0.20
+  max_degenerate_faces: 100
+  max_loose_verts: 0
+  max_uv_overlap_ratio: 0.05
+  min_uv_coverage: 0.35
+  max_z_min_abs_m: 0.01
+  max_retries: 2
+rigging:
+  enabled: false
+  max_bone_influences: 4

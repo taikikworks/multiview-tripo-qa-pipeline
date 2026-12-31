@@ -1,0 +1,153 @@
+"""Unified CLI for multiview-tripo-qa-pipeline (`multiview-qa`).
+
+Commands:
+  multiview-qa inspect <model.glb|fbx|obj> --preset unity [--html-out report.html]
+  multiview-qa check-views <views_dir> [--preset humanoid] [--no-symmetry]
+  multiview-qa risk "<subject>" [--category ...]
+  multiview-qa report --name MyAsset --mesh-qa mesh.json --out report.html
+  multiview-qa presets
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from multiview_qa.config import list_presets
+from multiview_qa.qa.mesh import inspect_mesh
+from multiview_qa.qa.multiview import evaluate_multiview_dir
+from multiview_qa.reports.html_report import generate_html_report
+from multiview_qa.risk import assess_risk
+
+
+def _write_json(path: str | None, data: dict[str, Any]) -> None:
+    if path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    res = inspect_mesh(
+        Path(args.model),
+        preset=args.preset,
+        blender_exe=args.blender,
+        prefer_blender=args.prefer_blender,
+    )
+    _write_json(args.json_out, res)
+    if args.html_out:
+        glb_rel = Path(args.model).name if Path(args.model).suffix.lower() == ".glb" else None
+        generate_html_report(
+            Path(args.html_out),
+            asset_name=Path(args.model).stem,
+            mesh_report=res,
+            glb_relative_path=glb_rel,
+        )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if res["verdict"] == "FAIL" and not args.no_fail:
+        return 2
+    return 0
+
+
+def cmd_check_views(args: argparse.Namespace) -> int:
+    sym = False if args.no_symmetry else (True if args.symmetry else None)
+    res = evaluate_multiview_dir(Path(args.input_dir), preset=args.preset, bilateral_symmetry=sym)
+    _write_json(args.json_out, res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if res["verdict"] == "FAIL" and not args.no_fail:
+        return 2
+    return 0
+
+
+def cmd_risk(args: argparse.Namespace) -> int:
+    res = assess_risk(args.subject, category=args.category)
+    _write_json(args.json_out, res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    def _load(p: str | None) -> dict[str, Any] | None:
+        return json.loads(Path(p).read_text(encoding="utf-8")) if p else None
+
+    previews: dict[str, Path] = {}
+    if args.preview_dir:
+        pdir = Path(args.preview_dir)
+        for img in sorted(pdir.glob("*.png")) + sorted(pdir.glob("*.jpg")):
+            previews[img.stem] = img
+
+    out = generate_html_report(
+        Path(args.out),
+        asset_name=args.name,
+        mesh_report=_load(args.mesh_qa),
+        multiview_report=_load(args.multiview_qa),
+        reimport_report=_load(args.reimport_qa),
+        gate_session=_load(args.gate_state),
+        preview_images=previews or None,
+        glb_relative_path=args.glb_path,
+    )
+    print(f"HTML QA report generated: {out}")
+    return 0
+
+
+def cmd_presets(_args: argparse.Namespace) -> int:
+    print(json.dumps({"presets": list_presets()}, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="multiview-qa", description="Quantitative 3D Asset & Multi-View QA CLI")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Inspect a 3D model (.glb/.obj/.fbx) against a preset")
+    p_ins.add_argument("model", help="Path to 3D model file")
+    p_ins.add_argument("--preset", default="unity", help="Preset name or path to YAML (default: unity)")
+    p_ins.add_argument("--blender", help="Optional Blender executable path for bmesh/FBX inspection")
+    p_ins.add_argument("--prefer-blender", action="store_true", help="Force Blender bmesh backend when available")
+    p_ins.add_argument("--json-out", help="Write JSON report to path")
+    p_ins.add_argument("--html-out", help="Write standalone HTML QA report to path")
+    p_ins.add_argument("--no-fail", action="store_true", help="Always exit 0 even on FAIL")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_mv = sub.add_parser("check-views", help="Run quantitative QA on orthographic multi-view images")
+    p_mv.add_argument("input_dir", help="Directory containing 01_front..06_bottom or front..bottom images")
+    p_mv.add_argument("--preset", default="humanoid", help="Preset name or YAML path")
+    p_mv.add_argument("--symmetry", action="store_true", help="Force bilateral symmetry Mirror IoU check")
+    p_mv.add_argument("--no-symmetry", action="store_true", help="Disable bilateral symmetry Mirror IoU check")
+    p_mv.add_argument("--json-out", help="Write JSON report to path")
+    p_mv.add_argument("--no-fail", action="store_true", help="Always exit 0 even on FAIL")
+    p_mv.set_defaults(func=cmd_check_views)
+
+    p_r = sub.add_parser("risk", help="Estimate pre-generation Image-to-3D failure risk before billing")
+    p_r.add_argument("subject", help="Subject description (e.g. 'fictional 14-inch laptop', 'medieval knight')")
+    p_r.add_argument("--category", help="Optional category hint")
+    p_r.add_argument("--json-out", help="Write JSON output to path")
+    p_r.set_defaults(func=cmd_risk)
+
+    p_rep = sub.add_parser("report", help="Generate standalone HTML QA dashboard from JSON artifacts")
+    p_rep.add_argument("--name", required=True, help="Asset display name")
+    p_rep.add_argument("--out", required=True, help="Output HTML file path")
+    p_rep.add_argument("--mesh-qa", help="Path to mesh QA JSON")
+    p_rep.add_argument("--multiview-qa", help="Path to multiview QA JSON")
+    p_rep.add_argument("--reimport-qa", help="Path to Blender reimport_qa_report.json")
+    p_rep.add_argument("--gate-state", help="Path to qa_gate state JSON")
+    p_rep.add_argument("--preview-dir", help="Directory of preview PNG/JPG images to embed")
+    p_rep.add_argument("--glb-path", help="Relative GLB path for interactive <model-viewer>")
+    p_rep.set_defaults(func=cmd_report)
+
+    p_pr = sub.add_parser("presets", help="List available QA presets")
+    p_pr.set_defaults(func=cmd_presets)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
