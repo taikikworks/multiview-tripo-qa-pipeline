@@ -38,7 +38,10 @@ multiview-qa check-views examples/sample_views --preset humanoid
 # 3. Check pre-generation Image-to-3D failure risk before spending credits
 multiview-qa risk "fictional 14-inch laptop"
 
-# 4. Dry-run the Tripo3D runner without an API key (validates views, paths & budget)
+# 4. Run zero-API synthetic fault-injection QA benchmark (TPR / FPR / F1)
+multiview-qa benchmark-synthetic
+
+# 5. Dry-run the Tripo3D runner without an API key (validates views, paths & budget)
 python scripts/tripo_multiview_runner.py \
   --dry-run --input-dir examples/sample_views --out-glb out/demo.glb --strict-views
 ```
@@ -106,7 +109,25 @@ multiview-qa report \
   --out ./out/export/qa_report.html
 ```
 
-### 4. Install Antigravity Agent Skill & Independent Critics (Optional)
+### 4. Auto-Rigging, LOD0–LOD3 Chain & Collision Proxy (Optional)
+```bash
+blender -b --factory-startup --python-exit-code 1 \
+  -P scripts/blender_rig_and_lod.py -- \
+  --model ./out/export/Models/MyAsset.glb \
+  --out-dir ./out/rig_lod \
+  --name MyAsset \
+  --rig-template humanoid \
+  --generate-lods \
+  --generate-collision
+
+# Audit surface deviation & 3-axis silhouette IoU between LOD0 and LOD1:
+multiview-qa compare ./out/rig_lod/Models/MyAsset_LOD0.glb ./out/rig_lod/Models/MyAsset_LOD1.glb
+
+# Audit PBR 6-map texture directory (PoT, normal-map unit length, flat-albedo check):
+multiview-qa check-textures ./out/export/Textures --expected-res 2048
+```
+
+### 5. Install Antigravity Agent Skill & Independent Critics (Optional)
 ```bash
 cp -r skill/nanobanana-tripo-fbx ~/.gemini/config/skills/
 cp agents/*.md ~/.gemini/config/agents/

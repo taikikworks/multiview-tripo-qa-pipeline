@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Deep Mesh Comparison & Texture QA (`multiview-qa compare` / `check-textures`)**:
+  - `src/multiview_qa/qa/compare.py`: Bidirectional Hausdorff / p95 / RMS surface deviation, 3-axis orthographic silhouette preservation IoU, and thin-geometry / sliver-triangle detection.
+  - `src/multiview_qa/qa/texture.py`: Automated PBR map audit (resolution, power-of-two, flat-albedo / excessive-black detection, tangent-space normal vector length & negative-Z validation).
+- **Specialist Critics & Cross-Model Consensus (`agents/` + `src/multiview_qa/qa/consensus.py`)**:
+  - Added 4 specialist read-only critics: `topology-critic.md`, `texture-critic.md`, `rigging-critic.md`, `export-critic.md`.
+  - Added category-aware specialist router (`select_specialists`), heterogeneous model panel analyzer (`evaluate_cross_model_panel`), and Condition A–F ablation experiment metrics evaluator (`evaluate_ablation_experiment`).
+- **Reusable Blender 5.2+ Auto-Rigging, LOD0–LOD3 & Collision Generator (`scripts/blender_rig_and_lod.py`)**:
+  - Bounding-box-fitted `humanoid` (18-bone), `quadruped` (21-bone), and `mechanical` (4-bone) templates with guaranteed 0 unassigned vertices, strict max-4 bone influence cap, Rest vs Action pose volume-preservation delta (%), LOD0–LOD3 chain with silhouette IoU tracking, convex hull `UCX_<Name>` collision proxy, and optional Unreal ORM texture packing.
+- **Zero-API Synthetic Fault Injection Benchmark (`benchmarks/synthetic_fault_benchmark.py`, `multiview-qa benchmark-synthetic`)**:
+  - Evaluates clean vs fault-injected meshes (open holes, loose vertices, degenerate faces, inverted winding, budget overflow) with TPR / FPR / F1 scoring (verified F1 = 1.000 in CI).
+- **Pluggable 3D Generation Provider Layer (`src/multiview_qa/providers/`)**:
+  - Abstract `MeshProvider` base class with `LocalMeshProvider` and `TripoProvider` implementations ready for future Meshy / Hunyuan3D / TRELLIS adapters.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

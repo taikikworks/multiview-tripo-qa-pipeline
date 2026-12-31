@@ -36,7 +36,10 @@ multiview-qa check-views examples/sample_views --preset humanoid
 # 3. 課金前に題材の Image-to-3D 失敗リスクを事前判定
 multiview-qa risk "fictional 14-inch laptop"
 
-# 4. API キー無しで Tripo3D Runner の入力・出力・予算チェックをドライラン
+# 4. API 不要の合成欠陥ベンチマーク（欠陥検出率 / 誤検出率 / F1）を実行
+multiview-qa benchmark-synthetic
+
+# 5. API キー無しで Tripo3D Runner の入力・出力・予算チェックをドライラン
 python scripts/tripo_multiview_runner.py \
   --dry-run --input-dir examples/sample_views --out-glb out/demo.glb --strict-views
 ```
@@ -104,7 +107,25 @@ multiview-qa report \
   --out ./out/export/qa_report.html
 ```
 
-### 4. Antigravity エージェントスキル＆検証 Critic の導入（任意）
+### 4. 自動リギング・LOD0〜LOD3・凸包コリジョン生成（任意）
+```bash
+blender -b --factory-startup --python-exit-code 1 \
+  -P scripts/blender_rig_and_lod.py -- \
+  --model ./out/export/Models/MyAsset.glb \
+  --out-dir ./out/rig_lod \
+  --name MyAsset \
+  --rig-template humanoid \
+  --generate-lods \
+  --generate-collision
+
+# LOD0 と LOD1 の表面誤差（Hausdorff/p95/RMS）＆3軸シルエット維持率を計測
+multiview-qa compare ./out/rig_lod/Models/MyAsset_LOD0.glb ./out/rig_lod/Models/MyAsset_LOD1.glb
+
+# PBR テクスチャ一式の解像度・2の冪乗・法線ベクトル整合性を定量チェック
+multiview-qa check-textures ./out/export/Textures --expected-res 2048
+```
+
+### 5. Antigravity エージェントスキル＆検証 Critic の導入（任意）
 ```bash
 cp -r skill/nanobanana-tripo-fbx ~/.gemini/config/skills/
 cp agents/*.md ~/.gemini/config/agents/

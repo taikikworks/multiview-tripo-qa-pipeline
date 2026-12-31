@@ -2,9 +2,12 @@
 
 Commands:
   multiview-qa inspect <model.glb|fbx|obj> --preset unity [--html-out report.html]
+  multiview-qa compare <high.glb|obj> <low.glb|obj> [--max-p95-pct 1.5]
   multiview-qa check-views <views_dir> [--preset humanoid] [--no-symmetry]
+  multiview-qa check-textures <textures_dir> [--expected-res 2048]
   multiview-qa risk "<subject>" [--category ...]
   multiview-qa report --name MyAsset --mesh-qa mesh.json --out report.html
+  multiview-qa benchmark-synthetic
   multiview-qa presets
 """
 
@@ -16,9 +19,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from multiview_qa.config import list_presets
+from multiview_qa.config import REPO_ROOT, list_presets
+from multiview_qa.qa.compare import compare_meshes
 from multiview_qa.qa.mesh import inspect_mesh
 from multiview_qa.qa.multiview import evaluate_multiview_dir
+from multiview_qa.qa.texture import inspect_texture_dir
 from multiview_qa.reports.html_report import generate_html_report
 from multiview_qa.risk import assess_risk
 
@@ -52,9 +57,32 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compare(args: argparse.Namespace) -> int:
+    res = compare_meshes(
+        Path(args.reference),
+        Path(args.candidate),
+        max_p95_pct=args.max_p95_pct,
+        min_silhouette_iou=args.min_iou,
+    )
+    _write_json(args.json_out, res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if res["verdict"] == "FAIL" and not args.no_fail:
+        return 2
+    return 0
+
+
 def cmd_check_views(args: argparse.Namespace) -> int:
     sym = False if args.no_symmetry else (True if args.symmetry else None)
     res = evaluate_multiview_dir(Path(args.input_dir), preset=args.preset, bilateral_symmetry=sym)
+    _write_json(args.json_out, res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if res["verdict"] == "FAIL" and not args.no_fail:
+        return 2
+    return 0
+
+
+def cmd_check_textures(args: argparse.Namespace) -> int:
+    res = inspect_texture_dir(Path(args.textures_dir), expected_res=args.expected_res)
     _write_json(args.json_out, res)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     if res["verdict"] == "FAIL" and not args.no_fail:
@@ -93,6 +121,16 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_benchmark_synthetic(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(REPO_ROOT / "benchmarks"))
+    from synthetic_fault_benchmark import run_synthetic_fault_benchmark
+
+    res = run_synthetic_fault_benchmark()
+    _write_json(args.json_out, res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res["summary"]["f1_score"] >= 0.99 else 2
+
+
 def cmd_presets(_args: argparse.Namespace) -> int:
     print(json.dumps({"presets": list_presets()}, indent=2))
     return 0
@@ -112,6 +150,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--no-fail", action="store_true", help="Always exit 0 even on FAIL")
     p_ins.set_defaults(func=cmd_inspect)
 
+    p_cmp = sub.add_parser("compare", help="Compare high-poly reference vs decimated/LOD candidate mesh")
+    p_cmp.add_argument("reference", help="Reference .glb/.obj path")
+    p_cmp.add_argument("candidate", help="Candidate/LOD .glb/.obj path")
+    p_cmp.add_argument("--max-p95-pct", type=float, default=1.5, help="Max 95th-percentile deviation %% of diagonal")
+    p_cmp.add_argument("--min-iou", type=float, default=0.90, help="Minimum 3-axis silhouette IoU")
+    p_cmp.add_argument("--json-out", help="Write JSON report to path")
+    p_cmp.add_argument("--no-fail", action="store_true", help="Always exit 0 even on FAIL")
+    p_cmp.set_defaults(func=cmd_compare)
+
     p_mv = sub.add_parser("check-views", help="Run quantitative QA on orthographic multi-view images")
     p_mv.add_argument("input_dir", help="Directory containing 01_front..06_bottom or front..bottom images")
     p_mv.add_argument("--preset", default="humanoid", help="Preset name or YAML path")
@@ -120,6 +167,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mv.add_argument("--json-out", help="Write JSON report to path")
     p_mv.add_argument("--no-fail", action="store_true", help="Always exit 0 even on FAIL")
     p_mv.set_defaults(func=cmd_check_views)
+
+    p_tx = sub.add_parser("check-textures", help="Audit PBR texture maps (resolution, PoT, normals, albedo)")
+    p_tx.add_argument("textures_dir", help="Directory containing PBR texture maps")
+    p_tx.add_argument("--expected-res", type=int, default=None, help="Require exact square resolution (e.g. 2048)")
+    p_tx.add_argument("--json-out", help="Write JSON report to path")
+    p_tx.add_argument("--no-fail", action="store_true", help="Always exit 0 even on FAIL")
+    p_tx.set_defaults(func=cmd_check_textures)
 
     p_r = sub.add_parser("risk", help="Estimate pre-generation Image-to-3D failure risk before billing")
     p_r.add_argument("subject", help="Subject description (e.g. 'fictional 14-inch laptop', 'medieval knight')")
@@ -137,6 +191,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--preview-dir", help="Directory of preview PNG/JPG images to embed")
     p_rep.add_argument("--glb-path", help="Relative GLB path for interactive <model-viewer>")
     p_rep.set_defaults(func=cmd_report)
+
+    p_bench = sub.add_parser("benchmark-synthetic", help="Run zero-API synthetic fault injection QA benchmark")
+    p_bench.add_argument("--json-out", help="Write benchmark JSON to path")
+    p_bench.set_defaults(func=cmd_benchmark_synthetic)
 
     p_pr = sub.add_parser("presets", help="List available QA presets")
     p_pr.set_defaults(func=cmd_presets)
