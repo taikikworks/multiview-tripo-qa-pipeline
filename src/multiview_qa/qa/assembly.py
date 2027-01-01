@@ -1,13 +1,14 @@
 """Pure-Python assembly manifest validation, BVH mesh surface distance, and per-part geometry QA.
 
-Separated from Blender (`bpy`) so headless unit tests, CLI manifest loaders, and CI can validate
-all assembly rules without requiring a Blender runtime.
+Separated from Blender (`bpy`) and self-contained (Python stdlib only) so headless unit tests,
+CLI manifest loaders, CI, and Blender's embedded Python share identical validation and geometry rules.
 """
 
 from __future__ import annotations
 
 import heapq
 import math
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 Vec3 = tuple[float, float, float]
@@ -15,8 +16,267 @@ AABB3 = tuple[Vec3, Vec3]
 Box6 = tuple[float, float, float, float, float, float]
 Tri3 = tuple[Vec3, Vec3, Vec3]
 
+# Business-level contact gap tolerance for floating-point rounding (meters).
 DEFAULT_GAP_EPS_M: float = 1e-7
-_GEOM_EPS: float = 1e-12
+
+# Dimensionless relative geometric tolerance (never compared directly to L^2 / L^3 / L^4 quantities).
+_REL_EPS: float = 1e-12
+_REL_EPS_SQ: float = _REL_EPS * _REL_EPS
+_BARY_EPS: float = 1e-9
+
+SUPPORTED_MESH_EXTENSIONS: frozenset[str] = frozenset({".glb", ".gltf", ".fbx", ".obj"})
+
+
+# ---------------------------------------------------------------------------
+# Strict numeric & manifest configuration validation (stdlib-only)
+# ---------------------------------------------------------------------------
+
+
+def validate_finite_number(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Validate that `value` is a finite number within optional [min_value, max_value].
+
+    Rejects None, booleans (before float coercion), NaN, +/-inf (numeric or string),
+    and non-numeric strings/objects with a ValueError containing `field_name`.
+    """
+    if value is None:
+        raise ValueError(f"Invalid value for '{field_name}': must be a finite number, got None")
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid value for '{field_name}': boolean {value!r} is not allowed")
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"Invalid value for '{field_name}': empty string is not a valid number")
+        try:
+            num = float(s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid value for '{field_name}': {value!r} is not a valid number") from exc
+    else:
+        raise ValueError(
+            f"Invalid value for '{field_name}': expected finite number, got {type(value).__name__} ({value!r})"
+        )
+
+    if not math.isfinite(num):
+        raise ValueError(f"Invalid value for '{field_name}': must be finite, got {value!r}")
+    if min_value is not None and num < min_value:
+        raise ValueError(f"Invalid value for '{field_name}': must be >= {min_value}, got {num}")
+    if max_value is not None and num > max_value:
+        raise ValueError(f"Invalid value for '{field_name}': must be <= {max_value}, got {num}")
+    return num
+
+
+def _validate_vec3_field(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> tuple[float, float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(
+            f"Invalid value for '{field_name}': expected a 3-element numeric sequence [X, Y, Z], got {value!r}"
+        )
+    return (
+        validate_finite_number(value[0], f"{field_name}[0]", min_value=min_value, max_value=max_value),
+        validate_finite_number(value[1], f"{field_name}[1]", min_value=min_value, max_value=max_value),
+        validate_finite_number(value[2], f"{field_name}[2]", min_value=min_value, max_value=max_value),
+    )
+
+
+def validate_qa_config(qa_cfg: Any) -> dict[str, Any]:
+    """Validate and normalize a manifest `qa` mapping, returning validated numeric defaults.
+
+    Omitted keys fall back to defaults; explicit `null`/None, booleans, NaN, +/-inf, negative
+    tolerances, and out-of-range overlap ratios raise ValueError naming the exact field.
+    """
+    if qa_cfg is None:
+        cfg: Mapping[str, Any] = {}
+    elif isinstance(qa_cfg, Mapping):
+        cfg = qa_cfg
+    else:
+        raise ValueError(f"Invalid value for 'qa': expected mapping/object, got {type(qa_cfg).__name__}")
+
+    errors: list[str] = []
+    out: dict[str, Any] = {}
+
+    def _opt_num(key: str, default: float, *, min_val: float | None = 0.0, max_val: float | None = None) -> float:
+        if key not in cfg:
+            return default
+        try:
+            return validate_finite_number(cfg[key], f"qa.{key}", min_value=min_val, max_value=max_val)
+        except ValueError as exc:
+            errors.append(str(exc))
+            return default
+
+    out["max_parent_gap_m"] = _opt_num("max_parent_gap_m", 0.01, min_val=0.0)
+    out["max_part_overlap_ratio"] = _opt_num("max_part_overlap_ratio", 0.35, min_val=0.0, max_val=1.0)
+    out["max_z_min_abs_m"] = _opt_num("max_z_min_abs_m", 0.015, min_val=0.0)
+    out["ground_tolerance_m"] = _opt_num("ground_tolerance_m", 0.001, min_val=0.0)
+    out["size_tolerance_m"] = _opt_num("size_tolerance_m", 0.001, min_val=0.0)
+
+    if "ground_part" in cfg and cfg["ground_part"] is not None:
+        if not isinstance(cfg["ground_part"], str) or not cfg["ground_part"].strip():
+            errors.append(f"Invalid value for 'qa.ground_part': expected non-empty string, got {cfg['ground_part']!r}")
+        else:
+            out["ground_part"] = cfg["ground_part"].strip()
+    elif "ground_part" in cfg:
+        out["ground_part"] = None
+
+    has_dim_part = "dimension_part" in cfg and cfg["dimension_part"] is not None
+    if has_dim_part:
+        if not isinstance(cfg["dimension_part"], str) or not cfg["dimension_part"].strip():
+            errors.append(
+                f"Invalid value for 'qa.dimension_part': expected non-empty string, got {cfg['dimension_part']!r}"
+            )
+        else:
+            out["dimension_part"] = cfg["dimension_part"].strip()
+    elif "dimension_part" in cfg:
+        out["dimension_part"] = None
+
+    if "expected_world_size_m" in cfg:
+        try:
+            vec = _validate_vec3_field(cfg["expected_world_size_m"], "qa.expected_world_size_m", min_value=0.0)
+            out["expected_world_size_m"] = [vec[0], vec[1], vec[2]]
+        except ValueError as exc:
+            errors.append(str(exc))
+    elif has_dim_part:
+        errors.append("Invalid value for 'qa.expected_world_size_m': required when qa.dimension_part is specified")
+
+    if errors:
+        raise ValueError("; ".join(errors))
+    return out
+
+
+def validate_manifest_numeric_fields(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate all QA thresholds and part numeric fields (size_m, location_m, rotation_deg, bevel_m)."""
+    errors: list[str] = []
+    qa_validated: dict[str, Any] = {}
+
+    if not isinstance(manifest, Mapping):
+        return {"ok": False, "errors": ["invalid_manifest: manifest root must be a mapping/object"], "qa": {}}
+
+    try:
+        qa_validated = validate_qa_config(manifest.get("qa"))
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    raw_parts = manifest.get("parts")
+    if isinstance(raw_parts, list):
+        for idx, part in enumerate(raw_parts):
+            if not isinstance(part, Mapping):
+                continue
+            pid = str(part.get("id") or f"#{idx + 1}").strip()
+            if "size_m" in part:
+                try:
+                    _validate_vec3_field(part["size_m"], f"parts[{pid}].size_m", min_value=0.0)
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if "location_m" in part:
+                try:
+                    _validate_vec3_field(part["location_m"], f"parts[{pid}].location_m")
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if "rotation_deg" in part:
+                try:
+                    _validate_vec3_field(part["rotation_deg"], f"parts[{pid}].rotation_deg")
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if "bevel_m" in part:
+                try:
+                    validate_finite_number(part["bevel_m"], f"parts[{pid}].bevel_m", min_value=0.0)
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if "material" in part and part["material"] is not None:
+                mat = part["material"]
+                if not isinstance(mat, Mapping):
+                    errors.append(f"Invalid value for 'parts[{pid}].material': expected mapping/object")
+                else:
+                    if "base_color" in mat:
+                        try:
+                            _validate_vec3_field(
+                                mat["base_color"], f"parts[{pid}].material.base_color", min_value=0.0, max_value=1.0
+                            )
+                        except ValueError as exc:
+                            errors.append(str(exc))
+                    for mkey in ("metallic", "roughness"):
+                        if mkey in mat:
+                            try:
+                                validate_finite_number(
+                                    mat[mkey], f"parts[{pid}].material.{mkey}", min_value=0.0, max_value=1.0
+                                )
+                            except ValueError as exc:
+                                errors.append(str(exc))
+
+    return {"ok": len(errors) == 0, "errors": errors, "qa": qa_validated}
+
+
+def validate_manifest_meshes(manifest: Mapping[str, Any], manifest_dir: Path) -> dict[str, Any]:
+    """Validate all explicit `mesh` references relative to the resolved manifest directory.
+
+    Distinguishes parts without a `mesh` key (procedural fallback allowed) from parts with
+    an explicit `mesh` key (must resolve to an existing, readable regular file with a
+    supported extension; never falls back to procedural generation).
+    """
+    errors: list[str] = []
+    resolved_meshes: dict[str, Path] = {}
+    base_dir = Path(manifest_dir).resolve()
+
+    raw_parts = manifest.get("parts") if isinstance(manifest, Mapping) else None
+    if not isinstance(raw_parts, list):
+        return {"ok": True, "errors": [], "resolved_meshes": {}}
+
+    for idx, part in enumerate(raw_parts):
+        if not isinstance(part, Mapping):
+            continue
+        if "mesh" not in part:
+            continue
+        pid = str(part.get("id") or f"#{idx + 1}").strip()
+        raw_mesh = part["mesh"]
+        if not isinstance(raw_mesh, str) or not raw_mesh.strip():
+            errors.append(
+                f"invalid_mesh: part={pid} mesh={raw_mesh!r} (explicit 'mesh' must be a non-empty file path string)"
+            )
+            continue
+
+        mesh_str = raw_mesh.strip()
+        cand = Path(mesh_str)
+        resolved = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
+
+        if not resolved.exists():
+            errors.append(f"missing_mesh: part={pid} mesh={mesh_str} resolved={resolved}")
+            continue
+        if not resolved.is_file():
+            errors.append(f"mesh_not_a_file: part={pid} mesh={mesh_str} resolved={resolved}")
+            continue
+        ext = resolved.suffix.lower()
+        if ext not in SUPPORTED_MESH_EXTENSIONS:
+            errors.append(
+                f"unsupported_mesh_format: part={pid} mesh={mesh_str} ext={ext or '<none>'} "
+                f"(supported={sorted(SUPPORTED_MESH_EXTENSIONS)})"
+            )
+            continue
+        try:
+            with resolved.open("rb") as fh:
+                fh.read(1)
+        except OSError as exc:
+            errors.append(f"unreadable_mesh: part={pid} mesh={mesh_str} reason={exc}")
+            continue
+
+        resolved_meshes[pid] = resolved
+
+    return {"ok": len(errors) == 0, "errors": errors, "resolved_meshes": resolved_meshes}
+
+
+# ---------------------------------------------------------------------------
+# Scale-invariant 3D triangle / segment distance & BVH surface distance
+# ---------------------------------------------------------------------------
 
 
 def _as_vec3(v: Sequence[float]) -> Vec3:
@@ -69,10 +329,42 @@ def _box_dist_sq(a: Box6, b: Box6) -> float:
     return dx * dx + dy * dy + dz * dz
 
 
+def _point_segment_dist_sq(p: Vec3, a: Vec3, b: Vec3) -> float:
+    """Exact squared Euclidean distance from point `p` to segment [a, b] (scale-invariant)."""
+    ab = _sub(b, a)
+    f = _dot(ab, ab)
+    if f == 0.0:
+        return _dist_sq_pt(p, a)
+    ap = _sub(p, a)
+    e = _dot(ap, ab)
+    if e <= 0.0:
+        return _dot(ap, ap)
+    if e >= f:
+        return _dist_sq_pt(p, b)
+    t = e / f
+    q = (a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2])
+    return _dist_sq_pt(p, q)
+
+
 def _point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> float:
-    """Exact squared Euclidean distance from 3D point `p` to triangle `(a, b, c)` (Ericson §5.1.5)."""
+    """Exact squared Euclidean distance from 3D point `p` to triangle `(a, b, c)` (Ericson §5.1.5).
+
+    Uses dimensionless cross-product degeneracy detection `|ab x ac|^2 <= rel_eps^2 * |ab|^2 * |ac|^2`
+    so small non-degenerate triangles are never misclassified as degenerate.
+    """
     ab = _sub(b, a)
     ac = _sub(c, a)
+    ab2 = _dot(ab, ab)
+    ac2 = _dot(ac, ac)
+    n = _cross(ab, ac)
+    n2 = _dot(n, n)
+    if ab2 == 0.0 or ac2 == 0.0 or n2 <= _REL_EPS_SQ * ab2 * ac2:
+        return min(
+            _point_segment_dist_sq(p, a, b),
+            _point_segment_dist_sq(p, b, c),
+            _point_segment_dist_sq(p, c, a),
+        )
+
     ap = _sub(p, a)
     d1 = _dot(ab, ap)
     d2 = _dot(ac, ap)
@@ -87,8 +379,8 @@ def _point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> float:
 
     vc = d1 * d4 - d3 * d2
     if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
-        denom = d1 - d3
-        v = d1 / denom if denom > _GEOM_EPS else 0.0
+        denom_ab = d1 - d3
+        v = d1 / denom_ab if denom_ab > 0.0 else 0.0
         q = (a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2])
         return _dist_sq_pt(p, q)
 
@@ -100,21 +392,20 @@ def _point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> float:
 
     vb = d5 * d2 - d1 * d6
     if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
-        denom = d2 - d6
-        w = d2 / denom if denom > _GEOM_EPS else 0.0
+        denom_ac = d2 - d6
+        w = d2 / denom_ac if denom_ac > 0.0 else 0.0
         q = (a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2])
         return _dist_sq_pt(p, q)
 
     va = d3 * d6 - d5 * d4
     if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
-        denom = (d4 - d3) + (d5 - d6)
-        w = (d4 - d3) / denom if denom > _GEOM_EPS else 0.0
+        denom_bc = (d4 - d3) + (d5 - d6)
+        w = (d4 - d3) / denom_bc if denom_bc > 0.0 else 0.0
         q = (b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2]))
         return _dist_sq_pt(p, q)
 
     denom = va + vb + vc
-    if denom <= _GEOM_EPS:
-        # Degenerate triangle: fall back to minimum distance to its 3 edges
+    if denom <= 0.0:
         return min(
             _point_segment_dist_sq(p, a, b),
             _point_segment_dist_sq(p, b, c),
@@ -130,52 +421,48 @@ def _point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> float:
     return _dist_sq_pt(p, q)
 
 
-def _point_segment_dist_sq(p: Vec3, a: Vec3, b: Vec3) -> float:
-    ab = _sub(b, a)
-    ap = _sub(p, a)
-    e = _dot(ap, ab)
-    if e <= 0.0:
-        return _dot(ap, ap)
-    f = _dot(ab, ab)
-    if e >= f:
-        bp = _sub(p, b)
-        return _dot(bp, bp)
-    return max(0.0, _dot(ap, ap) - (e * e) / f)
-
-
 def _segment_segment_dist_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> float:
-    """Exact squared Euclidean distance between 3D line segments [p1, q1] and [p2, q2] (Ericson §5.1.9)."""
+    """Exact squared Euclidean distance between 3D line segments [p1, q1] and [p2, q2] (Ericson §5.1.9).
+
+    Separates zero-length checks from dimensionless parallelism `|d1 x d2|^2 <= rel_eps^2 * |d1|^2 * |d2|^2`
+    so short orthogonal/skew edges are never misclassified as parallel.
+    """
     d1 = _sub(q1, p1)
     d2 = _sub(q2, p2)
-    r = _sub(p1, p2)
     a = _dot(d1, d1)
     e = _dot(d2, d2)
-    f = _dot(d2, r)
 
-    if a <= _GEOM_EPS and e <= _GEOM_EPS:
-        return _dot(r, r)
-    if a <= _GEOM_EPS:
-        s = 0.0
-        t = min(1.0, max(0.0, f / e))
-    else:
-        c = _dot(d1, r)
-        if e <= _GEOM_EPS:
-            t = 0.0
-            s = min(1.0, max(0.0, -c / a))
-        else:
-            b = _dot(d1, d2)
-            denom = a * e - b * b
-            if denom > _GEOM_EPS:
-                s = min(1.0, max(0.0, (b * f - c * e) / denom))
-            else:
-                s = 0.0
-            t = (b * s + f) / e
-            if t < 0.0:
-                t = 0.0
-                s = min(1.0, max(0.0, -c / a))
-            elif t > 1.0:
-                t = 1.0
-                s = min(1.0, max(0.0, (b - c) / a))
+    if a == 0.0 and e == 0.0:
+        return _dist_sq_pt(p1, p2)
+    if a == 0.0:
+        return _point_segment_dist_sq(p1, p2, q2)
+    if e == 0.0:
+        return _point_segment_dist_sq(p2, p1, q1)
+
+    cross_d = _cross(d1, d2)
+    cross_d2 = _dot(cross_d, cross_d)
+    if cross_d2 <= _REL_EPS_SQ * a * e:
+        # Parallel segments: minimum distance is always attained at one of the 4 endpoints
+        return min(
+            _point_segment_dist_sq(p1, p2, q2),
+            _point_segment_dist_sq(q1, p2, q2),
+            _point_segment_dist_sq(p2, p1, q1),
+            _point_segment_dist_sq(q2, p1, q1),
+        )
+
+    r = _sub(p1, p2)
+    b = _dot(d1, d2)
+    c = _dot(d1, r)
+    f = _dot(d2, r)
+    # cross_d2 == a*e - b*b (strictly positive and cancellation-free)
+    s = min(1.0, max(0.0, (b * f - c * e) / cross_d2))
+    t = (b * s + f) / e
+    if t < 0.0:
+        t = 0.0
+        s = min(1.0, max(0.0, -c / a))
+    elif t > 1.0:
+        t = 1.0
+        s = min(1.0, max(0.0, (b - c) / a))
 
     c1 = (p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s)
     c2 = (p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t)
@@ -183,25 +470,33 @@ def _segment_segment_dist_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> float:
 
 
 def _segment_triangle_intersects(p0: Vec3, p1: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool:
-    """Return True if segment [p0, p1] pierces triangle (a, b, c) (Möller-Trumbore)."""
+    """Return True if segment [p0, p1] pierces triangle (a, b, c) (scale-invariant Möller-Trumbore)."""
     d = _sub(p1, p0)
     e1 = _sub(b, a)
     e2 = _sub(c, a)
+    d2 = _dot(d, d)
+    e1_2 = _dot(e1, e1)
+    e2_2 = _dot(e2, e2)
+    if d2 == 0.0 or e1_2 == 0.0 or e2_2 == 0.0:
+        return False
+
     h = _cross(d, e2)
     det = _dot(e1, h)
-    if abs(det) <= _GEOM_EPS:
+    # Dimensionless check: det^2 <= rel_eps^2 * |d|^2 * |e1|^2 * |e2|^2 (both sides L^6)
+    if det * det <= _REL_EPS_SQ * d2 * e1_2 * e2_2:
         return False
+
     inv_det = 1.0 / det
     s = _sub(p0, a)
     u = inv_det * _dot(s, h)
-    if u < -1e-9 or u > 1.0 + 1e-9:
+    if u < -_BARY_EPS or u > 1.0 + _BARY_EPS:
         return False
     q = _cross(s, e1)
     v = inv_det * _dot(d, q)
-    if v < -1e-9 or (u + v) > 1.0 + 1e-9:
+    if v < -_BARY_EPS or (u + v) > 1.0 + _BARY_EPS:
         return False
     t = inv_det * _dot(e2, q)
-    return -1e-9 <= t <= 1.0 + 1e-9
+    return -_BARY_EPS <= t <= 1.0 + _BARY_EPS
 
 
 def triangle_triangle_dist_sq(tri_a: Tri3, tri_b: Tri3) -> float:
@@ -222,7 +517,7 @@ def triangle_triangle_dist_sq(tri_a: Tri3, tri_b: Tri3) -> float:
 
     # Vertex-to-triangle distances (6 checks; also catches coplanar containment as 0.0)
     best = _point_triangle_dist_sq(a0, b0, b1, b2)
-    if best <= 1e-18:
+    if best == 0.0:
         return 0.0
     for pt, target in (
         (a1, tri_b),
@@ -234,7 +529,7 @@ def triangle_triangle_dist_sq(tri_a: Tri3, tri_b: Tri3) -> float:
         d = _point_triangle_dist_sq(pt, target[0], target[1], target[2])
         if d < best:
             best = d
-            if best <= 1e-18:
+            if best == 0.0:
                 return 0.0
 
     # Edge-to-edge distances (9 checks; catches skew edges & coplanar edge crossings as 0.0)
@@ -245,7 +540,7 @@ def triangle_triangle_dist_sq(tri_a: Tri3, tri_b: Tri3) -> float:
             d = _segment_segment_dist_sq(p1, q1, p2, q2)
             if d < best:
                 best = d
-                if best <= 1e-18:
+                if best == 0.0:
                     return 0.0
 
     return best
@@ -396,7 +691,6 @@ def mesh_surface_distance(bvh_a: MeshBVH, bvh_b: MeshBVH) -> float:
                             return 0.0
             continue
 
-        # Decide which internal node to descend (prefer the non-leaf, or larger volume)
         if a_leaf:
             split_a = False
         elif b_leaf:
@@ -426,7 +720,9 @@ def mesh_surface_distance(bvh_a: MeshBVH, bvh_b: MeshBVH) -> float:
     return math.sqrt(max(0.0, best_sq))
 
 
-def aabb_gap_and_overlap_tuples(a_min: Sequence[float], a_max: Sequence[float], b_min: Sequence[float], b_max: Sequence[float]) -> tuple[float, float]:
+def aabb_gap_and_overlap_tuples(
+    a_min: Sequence[float], a_max: Sequence[float], b_min: Sequence[float], b_max: Sequence[float]
+) -> tuple[float, float]:
     """Pure-Python AABB gap (m) and overlap volume ratio of the smaller AABB."""
     dx = max(0.0, max(float(a_min[0]) - float(b_max[0]), float(b_min[0]) - float(a_max[0])))
     dy = max(0.0, max(float(a_min[1]) - float(b_max[1]), float(b_min[1]) - float(a_max[1])))
@@ -454,9 +750,18 @@ def evaluate_part_contact(
     max_part_overlap_ratio: float,
     gap_eps_m: float = DEFAULT_GAP_EPS_M,
 ) -> dict[str, Any]:
-    """Audit a single parent-child pair using exact mesh surface distance + AABB overlap warning."""
+    """Audit a single parent-child pair using exact mesh surface distance + AABB overlap warning.
+
+    Validates all numeric thresholds up front (rejecting NaN, +/-inf, bool, negative, out-of-range).
+    """
+    tol = validate_finite_number(max_parent_gap_m, "max_parent_gap_m", min_value=0.0)
+    ov_limit = validate_finite_number(max_part_overlap_ratio, "max_part_overlap_ratio", min_value=0.0, max_value=1.0)
+    eps = validate_finite_number(gap_eps_m, "gap_eps_m", min_value=0.0)
+
     aabb_gap_m, ov_ratio = aabb_gap_and_overlap_tuples(child_aabb[0], child_aabb[1], parent_aabb[0], parent_aabb[1])
-    tol = float(max_parent_gap_m)
+    if not (math.isfinite(aabb_gap_m) and math.isfinite(ov_ratio)):
+        raise ValueError(f"Non-finite AABB bounds for contact {part_id}->{parent_id}")
+
     failures: list[str] = []
     warnings: list[str] = []
 
@@ -480,14 +785,14 @@ def evaluate_part_contact(
             "warnings": warnings,
         }
 
-    if mesh_gap_m > tol + gap_eps_m:
+    if mesh_gap_m > tol + eps:
         failures.append(
             f"floating_part:{part_id}->{parent_id} mesh_gap={mesh_gap_m:.6f}m > "
             f"max_parent_gap={tol:.6f}m (aabb_gap={aabb_gap_m:.6f}m)"
         )
-    if ov_ratio > float(max_part_overlap_ratio):
+    if ov_ratio > ov_limit:
         warnings.append(
-            f"high_overlap:{part_id}->{parent_id} overlap_ratio={ov_ratio:.3f} > {max_part_overlap_ratio}"
+            f"high_overlap:{part_id}->{parent_id} overlap_ratio={ov_ratio:.3f} > {ov_limit}"
         )
 
     return {
@@ -507,10 +812,11 @@ def evaluate_part_contact(
 
 
 def validate_manifest_parts(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate part IDs and parent references before mesh generation (order-independent).
+    """Validate part IDs, parent references, and parent cycles before mesh generation (order-independent).
 
-    Allows parentless roots (parent omitted or None) and child-before-parent declarations.
-    Rejects empty/non-string IDs, duplicate IDs, self-references, and undefined parent IDs.
+    Allows parentless roots (parent omitted or None), multiple roots, sibling convergence, and
+    child-before-parent declarations. Rejects empty/non-string IDs, duplicate IDs, self-references,
+    undefined parent IDs, and parent cycles of length >= 2 (including cycles disconnected from roots).
     """
     errors: list[str] = []
     if not isinstance(manifest, Mapping):
@@ -551,22 +857,46 @@ def validate_manifest_parts(manifest: Mapping[str, Any]) -> dict[str, Any]:
         ordered_ids.append(pid)
         valid_entries.append((pid, part.get("parent")))
 
-    # Pass 2: validate all parent references against defined_ids
+    # Pass 2: validate all parent references & build normalized child -> parent map
     expected_contacts = 0
+    parent_of: dict[str, str | None] = {}
     for pid, raw_parent in valid_entries:
         if raw_parent is None:
+            parent_of[pid] = None
             continue
         if not isinstance(raw_parent, str) or not raw_parent.strip():
             errors.append(f"invalid_parent_id: part={pid} parent={raw_parent!r}")
+            parent_of[pid] = None
             continue
         parent_id = raw_parent.strip()
         if parent_id == pid:
             errors.append(f"self_parent: part={pid} parent={parent_id}")
+            parent_of[pid] = None
             continue
         if parent_id not in defined_ids:
             errors.append(f"missing_parent: part={pid} parent={parent_id}")
+            parent_of[pid] = None
             continue
+        parent_of[pid] = parent_id
         expected_contacts += 1
+
+    # Pass 3: detect parent cycles starting from every node (catches disconnected cycles too)
+    done: set[str] = set()
+    for start in ordered_ids:
+        if start in done:
+            continue
+        path: list[str] = []
+        index: dict[str, int] = {}
+        node: str | None = start
+        while node is not None and node not in done:
+            if node in index:
+                cycle = path[index[node] :] + [node]
+                errors.append("parent_cycle: " + " -> ".join(cycle))
+                break
+            index[node] = len(path)
+            path.append(node)
+            node = parent_of.get(node)
+        done.update(path)
 
     return {
         "ok": len(errors) == 0,
@@ -582,10 +912,10 @@ def evaluate_assembly_geometry(
 ) -> dict[str, Any]:
     """Evaluate post-grounding world-space AABBs against overall and per-part QA rules.
 
-    All numeric comparisons use full floating-point precision; rounding is applied only
-    when formatting display strings and serializable report fields.
+    Validates `qa_cfg` strictly up front. All numeric comparisons use full floating-point precision;
+    rounding is applied only when formatting display strings and serializable report fields.
     """
-    cfg = dict(qa_cfg or {})
+    validated_qa = validate_qa_config(qa_cfg)
     if not part_aabbs:
         return {
             "overall_min_m": [0.0, 0.0, 0.0],
@@ -602,6 +932,8 @@ def evaluate_assembly_geometry(
     for pid, (raw_min, raw_max) in part_aabbs.items():
         p_min = _as_vec3(raw_min)
         p_max = _as_vec3(raw_max)
+        if not (_is_finite_vec3(p_min) and _is_finite_vec3(p_max)):
+            raise ValueError(f"Non-finite AABB bounds for part '{pid}': min={p_min}, max={p_max}")
         normalized[str(pid)] = (p_min, p_max)
         size_raw = (p_max[0] - p_min[0], p_max[1] - p_min[1], p_max[2] - p_min[2])
         parts_report[str(pid)] = {
@@ -628,7 +960,7 @@ def evaluate_assembly_geometry(
     checks: dict[str, Any] = {}
 
     # 1. Overall assembly ground check (measured from post-grounding world AABBs)
-    max_z_abs = float(cfg.get("max_z_min_abs_m", 0.015))
+    max_z_abs = validated_qa["max_z_min_abs_m"]
     overall_ok = math.isfinite(g_min[2]) and abs(g_min[2]) <= max_z_abs
     overall_reason: str | None = None
     if not overall_ok:
@@ -646,10 +978,10 @@ def evaluate_assembly_geometry(
     }
 
     # 2. Optional part-specific ground contact check (e.g., ground_part: keyboard_base)
-    if "ground_part" in cfg and cfg.get("ground_part") is not None:
-        ground_part = str(cfg["ground_part"]).strip()
-        ground_tol = float(cfg.get("ground_tolerance_m", 0.001))
-        if not ground_part or ground_part not in normalized:
+    ground_part = validated_qa.get("ground_part")
+    if ground_part is not None:
+        ground_tol = validated_qa["ground_tolerance_m"]
+        if ground_part not in normalized:
             reason = (
                 f"missing_ground_part: part='{ground_part}' not found in assembled parts "
                 f"{sorted(normalized.keys())}"
@@ -683,11 +1015,11 @@ def evaluate_assembly_geometry(
             }
 
     # 3. Optional part-specific world-axis dimension check (e.g., dimension_part: hinge)
-    if "dimension_part" in cfg and cfg.get("dimension_part") is not None:
-        dim_part = str(cfg["dimension_part"]).strip()
-        expected_raw = cfg.get("expected_world_size_m")
-        size_tol = float(cfg.get("size_tolerance_m", 0.001))
-        if not dim_part or dim_part not in normalized:
+    dim_part = validated_qa.get("dimension_part")
+    if dim_part is not None:
+        expected_list = validated_qa["expected_world_size_m"]
+        size_tol = validated_qa["size_tolerance_m"]
+        if dim_part not in normalized:
             reason = (
                 f"missing_dimension_part: part='{dim_part}' not found in assembled parts "
                 f"{sorted(normalized.keys())}"
@@ -697,35 +1029,18 @@ def evaluate_assembly_geometry(
                 "passed": False,
                 "part": dim_part,
                 "measured_world_size_m": None,
-                "expected_world_size_m": expected_raw,
-                "tolerance_m": size_tol,
-                "reason": reason,
-            }
-        elif not (isinstance(expected_raw, (list, tuple)) and len(expected_raw) == 3):
-            reason = (
-                f"invalid_expected_world_size: part={dim_part} "
-                f"expected_world_size_m={expected_raw!r} (expected 3 numbers [X, Y, Z])"
-            )
-            failures.append(reason)
-            checks["dimension_part"] = {
-                "passed": False,
-                "part": dim_part,
-                "measured_world_size_m": parts_report[dim_part]["world_size_m"],
-                "expected_world_size_m": expected_raw,
+                "expected_world_size_m": expected_list,
                 "tolerance_m": size_tol,
                 "reason": reason,
             }
         else:
             p_min, p_max = normalized[dim_part]
             measured_size = (p_max[0] - p_min[0], p_max[1] - p_min[1], p_max[2] - p_min[2])
-            expected_size = _as_vec3(expected_raw)
+            expected_size = _as_vec3(expected_list)
             bad_axes: list[str] = []
-            if not _is_finite_vec3(measured_size) or not _is_finite_vec3(expected_size):
-                bad_axes.append("non_finite")
-            else:
-                for axis_label, m_val, e_val in zip(("X", "Y", "Z"), measured_size, expected_size):
-                    if abs(m_val - e_val) > size_tol:
-                        bad_axes.append(f"{axis_label}={m_val:.6f}m!=expected {e_val:.6f}m")
+            for axis_label, m_val, e_val in zip(("X", "Y", "Z"), measured_size, expected_size):
+                if abs(m_val - e_val) > size_tol:
+                    bad_axes.append(f"{axis_label}={m_val:.6f}m!=expected {e_val:.6f}m")
             dim_ok = len(bad_axes) == 0
             reason = None
             if not dim_ok:

@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.5] - 2027-01-01
+
+### Fixed
+- **Parent Cycle Detection (`qa/assembly.py`, `part_split.py`, `blender/blender_assemble_parts.py`):**
+  - Added full graph cycle detection in `validate_manifest_parts()` starting from all declared part IDs (catching 2-node cycles like `hinge -> display_lid -> hinge` and multi-node cycles disconnected from roots like `arm -> pivot -> gear -> arm`), reporting exact cycle paths (`parent_cycle: ...`) before mesh generation while keeping forward references, multiple roots, and sibling convergence valid.
+- **Strict External Mesh Validation & Artifact Protection (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Separated parts without a `mesh` key (procedural generation preserved) from parts specifying `mesh` (never falls back to procedural primitives even if `generator` is also present).
+  - Pre-flight `validate_manifest_meshes()` resolves relative paths against the actual loaded manifest's parent directory and rejects missing files, directories, unreadable files, empty/non-string values, and unsupported extensions (`.glb`, `.gltf`, `.fbx`, `.obj` supported case-insensitively).
+  - Blender importer exceptions, cancellations, and 0-mesh imports are captured as `mesh_import_failed` before export; pre-flight and import errors write `Preview/assembly_qa_report.json` (`verdict="FAIL"`, `part_count=0`, `contacts=[]`, `outputs={"glb": null, "fbx": null, "preview_sheet": null}`) with exit code `2` without deleting or overwriting existing `Models/` artifacts.
+- **Strict Geometry QA Numeric Validation & RFC 8259 JSON Output (`qa/assembly.py`, `part_split.py`, `blender/blender_assemble_parts.py`):**
+  - Added stdlib-only `validate_finite_number()`, `validate_qa_config()`, and `validate_manifest_numeric_fields()` shared identically across Python loaders, direct `evaluate_part_contact()` / `evaluate_assembly_geometry()` calls, and Blender's embedded Python.
+  - Rejects `NaN`, `±inf` (numeric or string), booleans (before `float()` coercion), explicit `null` on tolerances, negative tolerances, and out-of-range `max_part_overlap_ratio` (`[0, 1]`), while preserving explicit `0`, ratio `1`, and signed negative `location_m` / `rotation_deg`.
+  - Enforced `json.dumps(..., allow_nan=False)` across assembly QA reports and `@@ASSEMBLY@@` notifications (with strict-JSON fallback on serialization error).
+- **Scale-Invariant Tiny-Triangle Surface Distance (`qa/assembly.py`):**
+  - Replaced fixed-dimension `_GEOM_EPS = 1e-12` comparisons across `_point_triangle_dist_sq()`, `_segment_segment_dist_sq()`, and `_segment_triangle_intersects()` with dimensionless relative predicates (`|ab × ac|² <= rel_eps² |ab|² |ac|²`, `|d1 × d2|² <= rel_eps² |d1|² |d2|²`, `det² <= rel_eps² |d|² |e1|² |e2|²`) and exact endpoint projection for parallel segments.
+  - Restores subdivision invariance (`0 mm` stays `0 mm`, `8 mm` stays `8 mm` after 4-way midpoint subdivision), exact tiny skew-edge distance (`0.4 mm`), and `PASS` (`8.0 mm`) on `0.9 mm` boundary boxes without relaxing any QA tolerance.
+
+### Added
+- Added formal regression suite `tests/test_v055_fixes.py` covering 2-node & disconnected 3-node cycles, external mesh path/format/import-failure protection, strict numeric validation & RFC 8259 `parse_constant` JSON checks, and subdivision-invariant tiny-triangle/skew-edge/boundary-box distance precision.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` verification for wheel and sdist installs to assert cycle detection, mesh validation, numeric validation, and subdivision invariance.
+
 ## [0.5.4] - 2027-01-01
 
 ### Fixed

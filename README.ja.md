@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.4"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.5"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -93,10 +93,14 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **状態ファイルの共有・実メッシュ距離・親参照検証と予算保護 (`v0.5.4`):**
-> - **状態ファイル共有条件（`GateSession`）:** 同一ローカルファイルシステム上で複数スレッドや別プロセスが同じ `--state-json` を共有する場合、固定の別ファイル `<state>.lock`（Windows は `msvcrt.locking`・POSIX は `fcntl.flock`＋プロセス内スレッドロック）と一意な一時ファイル経由の `os.replace()` で「最新読込 → 検証 → 判定 → 保存」を直列化します。発生済み消費・`accounted_task_ids`・履歴・人の判定・より厳しい上限が後勝ちで消えず、古いスナップショットの直接 `save()` は `ConcurrentStateModificationError` で拒否されます（外部 API 通信中はロックを保持せず、未送信の将来課金予約は対象外です）。
-> - **予算入力検証と「見積省略／明示 `0`」:** Gate・Runner・`TripoProvider` は負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否し、破損 state は `CORRUPTED_STATE`（終了コード `2`）で原本を 1 バイトも変更しません。有効上限（`0` を含む）の下で `next_attempt_estimated_credits` の省略・`null` は費用不明として停止し、明示的な `0` のみ 0 クレジット見積として扱います。
-> - **実メッシュ距離フィールドと親参照エラー（`qa/assembly.py` + `blender_assemble_parts.py`）:** `Preview/assembly_qa_report.json` の `contacts[]` では、`gap_m` および `mesh_gap_m` に合否判定の根拠となる実三角形メッシュ間の最短表面距離（対 `max_parent_gap_m`）を記録し、従来の外接箱距離は `aabb_gap_m` へ分離しています（`measurement_method`・`overlap_ratio` も併記）。部品生成前に全 ID と `parent` 参照を検証し（親なしルートおよび子先出し記述は許可）、未定義の親（例：`hinge_typo`）・重複 ID・空 ID・自己参照は `verdict="FAIL"`（終了コード `2`・`contacts: []`）でレポート出力して停止します。
+> **状態ファイル共有・親参照／外部メッシュ保護・数値範囲と実メッシュ距離 (`v0.5.5`):**
+> - **状態ファイル共有条件（`GateSession`）:** 同一ローカルファイルシステム上で複数スレッドや別プロセスが同じ `--state-json` を共有する場合、固定の別ファイル `<state>.lock`（Windows: `msvcrt.locking` / POSIX: `fcntl.flock`＋プロセス内スレッドロック）と一意な一時ファイル経由の `os.replace()` で「最新読込 → 検証 → 判定 → 保存」を直列化します（古いスナップショットの直接 `save()` は `ConcurrentStateModificationError` で拒否）。
+> - **予算入力検証と「見積省略／明示 `0`」:** Gate・Runner・`TripoProvider` は負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否し、破損 state は `CORRUPTED_STATE`（終了コード `2`）で原本を保護します。有効上限（`0` を含む）の下で `next_attempt_estimated_credits` の省略・`null` は費用不明として停止し、明示的な `0` のみ 0 クレジット見積として扱います。
+> - **親参照・外部メッシュ欠損・数値有効範囲・実メッシュ距離（`qa/assembly.py` + `blender_assemble_parts.py`）:**
+>   - **親参照と循環検出:** 親なしルート・複数ルート・共通親を持つ兄弟・子先出し記述は許可。未定義の親（例：`hinge_typo`）・空／重複 ID・自己参照・2 部品以上の循環（根から独立した循環を含む）は部品生成前に `parent_cycle` 等で `FAIL`（終了コード `2`）にします。
+>   - **外部メッシュ欠損時の扱い:** `mesh` キー未指定は手続き生成を維持。`mesh` を明示した場合は実際に読み込んだマニフェストの親ディレクトリ基準で実在・通常ファイル・読取可否・対応拡張子（`.glb`, `.gltf`, `.fbx`, `.obj`、大小文字区別なし）を事前検査します。欠損・ディレクトリ・未対応形式・インポート失敗時は `generator` 併記であっても代替形状を生成せず、`Models/` 配下の既存成果物を保護したまま `FAIL`（終了コード `2`・`outputs` 各値 `null`）を返します。
+>   - **形状 QA 数値の有効範囲と厳格 JSON:** `max_parent_gap_m`・`max_z_min_abs_m`・`ground_tolerance_m`・`size_tolerance_m`・`gap_eps_m` は有限かつ `0` 以上、`max_part_overlap_ratio` は有限かつ `0` 以上 `1` 以下、`expected_world_size_m` は有限非負の 3 要素、`location_m`・`rotation_deg` は負値を含む有限 3 要素を有効とします（`NaN`・`±inf`・真偽値・明示 `null` は判定前に拒否。レポートはすべて `allow_nan=False` の標準 JSON で出力）。
+>   - **縮尺不変の実メッシュ距離:** `contacts[]` の `gap_m` / `mesh_gap_m` は無次元相対判定による実三角形メッシュ間の最短表面距離（面分割や微小三角形でも不変）、`aabb_gap_m` は従来の外接箱距離を記録します。
 > - **ブラインド作業フォルダ保護:** `stage_blind_images()` は実行ごとの専用 `blind_<unique>` サブディレクトリを使用し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影

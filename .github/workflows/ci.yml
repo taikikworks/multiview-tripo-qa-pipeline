@@ -90,6 +90,9 @@ jobs:
             build_mesh_bvh,
             evaluate_assembly_geometry,
             evaluate_part_contact,
+            mesh_surface_distance,
+            validate_manifest_meshes,
+            validate_manifest_numeric_fields,
             validate_manifest_parts,
           )
           from multiview_qa.qa.gate import GateSession
@@ -119,6 +122,18 @@ jobs:
           next(p for p in bad_laptop["parts"] if p["id"] == "display_lid")["parent"] = "hinge_typo"
           chk_bad = validate_manifest_parts(bad_laptop)
           assert not chk_bad["ok"] and "hinge_typo" in " ".join(chk_bad["errors"]), chk_bad
+
+          # Verify v0.5.5 cycle detection, mesh validation, numeric validation & subdivision invariance
+          cyc = validate_manifest_parts({"parts": [{"id": "a", "parent": "b"}, {"id": "b", "parent": "a"}]})
+          assert not cyc["ok"] and "parent_cycle" in " ".join(cyc["errors"]), cyc
+          bad_num = validate_manifest_numeric_fields({"qa": {"max_parent_gap_m": "NaN"}, "parts": []})
+          assert not bad_num["ok"] and "max_parent_gap_m" in " ".join(bad_num["errors"]), bad_num
+          miss_mesh = validate_manifest_meshes({"parts": [{"id": "lid", "mesh": "lost.glb"}]}, Path("."))
+          assert not miss_mesh["ok"] and "lost.glb" in " ".join(miss_mesh["errors"]), miss_mesh
+          v_sub = [(0,0,0),(.0018,0,0),(0,.0018,0),(.0009,0,0),(.0009,.0009,0),(0,.0009,0)]
+          sub_bvh = build_mesh_bvh(v_sub, [(0,3,5),(3,1,4),(5,4,2),(3,4,5)])
+          prb_bvh = build_mesh_bvh([(.0002,.0002,.008),(.0003,.0002,.008),(.0002,.0003,.008)], [(0,1,2)])
+          assert abs(mesh_surface_distance(sub_bvh, prb_bvh) - 0.008) <= 1e-9
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"

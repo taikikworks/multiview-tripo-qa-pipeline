@@ -48,8 +48,14 @@ def _load_assembly_qa_module():
 _asm_qa = _load_assembly_qa_module()
 evaluate_assembly_geometry = _asm_qa.evaluate_assembly_geometry
 validate_manifest_parts = _asm_qa.validate_manifest_parts
+validate_manifest_numeric_fields = _asm_qa.validate_manifest_numeric_fields
+validate_manifest_meshes = _asm_qa.validate_manifest_meshes
 build_mesh_bvh = _asm_qa.build_mesh_bvh
 evaluate_part_contact = _asm_qa.evaluate_part_contact
+
+
+class MeshImportError(RuntimeError):
+    """Raised when an explicitly requested external mesh cannot be imported into Blender."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -144,7 +150,7 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
+def resolve_manifest_path(path: Path) -> Path:
     resolved = path
     if not resolved.is_file():
         pkg_root = Path(__file__).resolve().parent.parent
@@ -158,6 +164,11 @@ def load_manifest(path: Path) -> dict[str, Any]:
             if cand.is_file():
                 resolved = cand
                 break
+    return resolved.resolve()
+
+
+def load_manifest(path: Path) -> dict[str, Any]:
+    resolved = resolve_manifest_path(path)
     text = resolved.read_text(encoding="utf-8")
     if resolved.suffix.lower() == ".json":
         return json.loads(text)
@@ -217,59 +228,83 @@ def make_material(name: str, spec: dict[str, Any]) -> bpy.types.Material:
     return mat
 
 
-def create_part_object(part: dict[str, Any], manifest_dir: Path) -> bpy.types.Object:
-    pid = str(part["id"])
-    mesh_file = part.get("mesh")
-    sx, sy, sz = [float(v) for v in part.get("size_m", [0.1, 0.1, 0.1])]
-
-    if mesh_file and (manifest_dir / mesh_file).is_file():
-        src = (manifest_dir / mesh_file).resolve()
-        before = set(bpy.context.scene.objects)
-        ext = src.suffix.lower()
+def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.types.Object:
+    """Import an explicitly specified external mesh file; never fall back to procedural primitives."""
+    before = set(bpy.context.scene.objects)
+    ext = resolved_path.suffix.lower()
+    try:
         if ext in (".glb", ".gltf"):
-            bpy.ops.import_scene.gltf(filepath=str(src))
+            ret = bpy.ops.import_scene.gltf(filepath=str(resolved_path))
         elif ext == ".fbx":
-            bpy.ops.import_scene.fbx(filepath=str(src))
+            ret = bpy.ops.import_scene.fbx(filepath=str(resolved_path))
         elif ext == ".obj":
-            bpy.ops.wm.obj_import(filepath=str(src))
-        new_meshes = [o for o in bpy.context.scene.objects if o not in before and o.type == "MESH"]
-        if not new_meshes:
-            raise RuntimeError(f"Part '{pid}' mesh file had no MESH objects: {src}")
-        bpy.ops.object.select_all(action="DESELECT")
-        for m in new_meshes:
-            m.data.transform(m.matrix_world.copy())
-            m.matrix_world = Matrix.Identity(4)
-            m.select_set(True)
-        bpy.context.view_layer.objects.active = new_meshes[0]
-        if len(new_meshes) > 1:
-            bpy.ops.object.join()
-        ob = bpy.context.view_layer.objects.active
-        ob.name = pid
-    else:
-        gen = str(part.get("generator", "procedural_box"))
-        if gen == "procedural_cylinder":
-            bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.5, depth=1.0, location=(0, 0, 0))
-            ob = bpy.context.active_object
-            ob.data.transform(Matrix.Diagonal((sx, sy, sz, 1.0)))
+            ret = bpy.ops.wm.obj_import(filepath=str(resolved_path))
         else:
-            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
-            ob = bpy.context.active_object
-            ob.data.transform(Matrix.Diagonal((sx, sy, sz, 1.0)))
-            bevel = float(part.get("bevel_m", 0.0))
-            if bevel > 0.0:
-                bm = bmesh.new()
-                bm.from_mesh(ob.data)
-                bmesh.ops.bevel(bm, geom=bm.edges[:], offset=bevel, segments=2, affect="EDGES", clamp_overlap=True)
-                bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-                bm.to_mesh(ob.data)
-                bm.free()
-        ob.name = pid
-        if "material" in part:
-            ob.data.materials.clear()
-            ob.data.materials.append(make_material(f"M_{pid}", part["material"]))
+            raise MeshImportError(f"mesh_import_failed: part={pid} mesh={mesh_spec} reason=unsupported_extension({ext})")
+    except MeshImportError:
+        raise
+    except Exception as exc:
+        raise MeshImportError(f"mesh_import_failed: part={pid} mesh={mesh_spec} reason={exc}") from exc
+
+    if not isinstance(ret, set) or "FINISHED" not in ret:
+        raise MeshImportError(f"mesh_import_failed: part={pid} mesh={mesh_spec} reason=importer_returned({ret!r})")
+
+    new_meshes = [o for o in bpy.context.scene.objects if o not in before and o.type == "MESH"]
+    if not new_meshes:
+        raise MeshImportError(f"mesh_import_failed: part={pid} mesh={mesh_spec} reason=no_mesh_objects_imported")
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for m in new_meshes:
+        m.data.transform(m.matrix_world.copy())
+        m.matrix_world = Matrix.Identity(4)
+        m.select_set(True)
+    bpy.context.view_layer.objects.active = new_meshes[0]
+    if len(new_meshes) > 1:
+        bpy.ops.object.join()
+    ob = bpy.context.view_layer.objects.active
+    ob.name = pid
+    return ob
+
+
+def generate_procedural_part(part: dict[str, Any]) -> bpy.types.Object:
+    pid = str(part["id"]).strip()
+    sx, sy, sz = [float(v) for v in part.get("size_m", [0.1, 0.1, 0.1])]
+    gen = str(part.get("generator", "procedural_box"))
+    if gen == "procedural_cylinder":
+        bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.5, depth=1.0, location=(0, 0, 0))
+        ob = bpy.context.active_object
+        ob.data.transform(Matrix.Diagonal((sx, sy, sz, 1.0)))
+    else:
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
+        ob = bpy.context.active_object
+        ob.data.transform(Matrix.Diagonal((sx, sy, sz, 1.0)))
+        bevel = float(part.get("bevel_m", 0.0))
+        if bevel > 0.0:
+            bm = bmesh.new()
+            bm.from_mesh(ob.data)
+            bmesh.ops.bevel(bm, geom=bm.edges[:], offset=bevel, segments=2, affect="EDGES", clamp_overlap=True)
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            bm.to_mesh(ob.data)
+            bm.free()
+    ob.name = pid
+    if "material" in part and part["material"] is not None:
+        ob.data.materials.clear()
+        ob.data.materials.append(make_material(f"M_{pid}", part["material"]))
+    return ob
+
+
+def create_part_object(part: dict[str, Any], resolved_meshes: dict[str, Path]) -> bpy.types.Object:
+    pid = str(part["id"]).strip()
+    if "mesh" in part:
+        resolved_path = resolved_meshes.get(pid)
+        if resolved_path is None:
+            raise MeshImportError(f"mesh_import_failed: part={pid} mesh={part.get('mesh')!r} reason=unresolved_mesh")
+        ob = import_required_mesh(pid, str(part["mesh"]), resolved_path)
+    else:
+        ob = generate_procedural_part(part)
 
     # Bake placement transform deterministically into vertices
-    loc = Vector(part.get("location_m", [0.0, 0.0, 0.0]))
+    loc = Vector([float(v) for v in part.get("location_m", [0.0, 0.0, 0.0])])
     rot = Euler(tuple(math.radians(float(a)) for a in part.get("rotation_deg", [0.0, 0.0, 0.0])), "XYZ")
     xform = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
     ob.data.transform(xform)
@@ -341,29 +376,19 @@ def extract_world_mesh(ob: bpy.types.Object) -> tuple[list[tuple[float, float, f
     return verts, tris
 
 
-def main() -> int:
-    args = parse_args()
-    manifest_path = Path(args.manifest).resolve()
-    manifest = load_manifest(manifest_path)
-    out_dir = Path(args.out_dir).resolve()
-    models_dir = out_dir / "Models"
-    preview_dir = out_dir / "Preview"
-    tmp_dir = out_dir / "_tmp_asm"
-    for d in (models_dir, preview_dir, tmp_dir):
-        d.mkdir(parents=True, exist_ok=True)
-
-    asset_name = str(manifest.get("name", manifest_path.stem))
-    qa_cfg = manifest.get("qa", {})
-    max_gap_m = float(qa_cfg.get("max_parent_gap_m", 0.01))
-    max_ov_ratio = float(qa_cfg.get("max_part_overlap_ratio", 0.35))
-
-    # Validate manifest part IDs & parent references BEFORE creating meshes or reporting outputs
-    manifest_check = validate_manifest_parts(manifest)
-    if not manifest_check["ok"]:
-        report = {
+def _write_strict_report(preview_dir: Path, report: dict[str, Any]) -> int:
+    """Serialize report with strict RFC 8259 JSON (allow_nan=False) and emit @@ASSEMBLY@@ line."""
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    rep_path = preview_dir / "assembly_qa_report.json"
+    try:
+        serialized = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        verdict = str(report.get("verdict", "FAIL"))
+    except ValueError as exc:
+        verdict = "FAIL"
+        fallback = {
             "verdict": "FAIL",
-            "asset_name": asset_name,
-            "manifest": str(manifest_path),
+            "asset_name": str(report.get("asset_name", "Unknown")),
+            "manifest": str(report.get("manifest", "")),
             "part_count": 0,
             "total_triangles": 0,
             "dimensions_m": [0.0, 0.0, 0.0],
@@ -371,32 +396,92 @@ def main() -> int:
             "parts": {},
             "part_qa_checks": {},
             "contacts": [],
-            "outputs": {
-                "glb": None,
-                "fbx": None,
-                "preview_sheet": None,
-            },
-            "failures": manifest_check["errors"],
+            "outputs": {"glb": None, "fbx": None, "preview_sheet": None},
+            "failures": [f"json_serialization_error: non-finite number detected ({exc})"],
             "warnings": [],
         }
-        rep_path = preview_dir / "assembly_qa_report.json"
-        rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print("@@ASSEMBLY@@" + json.dumps({"verdict": "FAIL", "report": str(rep_path)}, ensure_ascii=False))
-        return 2
+        serialized = json.dumps(fallback, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    rep_path.write_text(serialized, encoding="utf-8")
+    print("@@ASSEMBLY@@" + json.dumps({"verdict": verdict, "report": str(rep_path)}, ensure_ascii=False, allow_nan=False))
+    return 2 if verdict == "FAIL" else 0
+
+
+def _write_preflight_failure(
+    preview_dir: Path, asset_name: str, manifest_path: Path, failures: list[str]
+) -> int:
+    report = {
+        "verdict": "FAIL",
+        "asset_name": asset_name,
+        "manifest": str(manifest_path),
+        "part_count": 0,
+        "total_triangles": 0,
+        "dimensions_m": [0.0, 0.0, 0.0],
+        "z_min_m": 0.0,
+        "parts": {},
+        "part_qa_checks": {},
+        "contacts": [],
+        "outputs": {
+            "glb": None,
+            "fbx": None,
+            "preview_sheet": None,
+        },
+        "failures": list(failures),
+        "warnings": [],
+    }
+    return _write_strict_report(preview_dir, report)
+
+
+def main() -> int:
+    args = parse_args()
+    manifest_path = resolve_manifest_path(Path(args.manifest))
+    out_dir = Path(args.out_dir).resolve()
+    models_dir = out_dir / "Models"
+    preview_dir = out_dir / "Preview"
+    tmp_dir = out_dir / "_tmp_asm"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        manifest = load_manifest(manifest_path)
+    except Exception as exc:
+        return _write_preflight_failure(
+            preview_dir, manifest_path.stem, manifest_path, [f"manifest_load_error: {exc}"]
+        )
+
+    asset_name = str(manifest.get("name", manifest_path.stem)) if isinstance(manifest, dict) else manifest_path.stem
+
+    # Pre-flight validation BEFORE touching Models/ or generating/importing any meshes
+    manifest_check = validate_manifest_parts(manifest)
+    numeric_check = validate_manifest_numeric_fields(manifest)
+    mesh_check = validate_manifest_meshes(manifest, manifest_path.parent)
+    preflight_errors = manifest_check["errors"] + numeric_check["errors"] + mesh_check["errors"]
+    if preflight_errors:
+        return _write_preflight_failure(preview_dir, asset_name, manifest_path, preflight_errors)
+
+    qa_cfg = numeric_check["qa"]
+    max_gap_m = qa_cfg["max_parent_gap_m"]
+    max_ov_ratio = qa_cfg["max_part_overlap_ratio"]
+    resolved_meshes = mesh_check["resolved_meshes"]
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     parts_by_id: dict[str, bpy.types.Object] = {}
     aabbs: dict[str, tuple[Vector, Vector]] = {}
     part_bvhs: dict[str, Any] = {}
 
-    for part in manifest.get("parts", []):
-        pid = str(part["id"]).strip()
-        ob = create_part_object(part, manifest_path.parent)
-        parts_by_id[pid] = ob
-        aabbs[pid] = world_aabb(ob)
+    try:
+        for part in manifest.get("parts", []):
+            pid = str(part["id"]).strip()
+            ob = create_part_object(part, resolved_meshes)
+            parts_by_id[pid] = ob
+            aabbs[pid] = world_aabb(ob)
+    except MeshImportError as exc:
+        # Abort before exporting so existing Models/ artifacts are never overwritten
+        return _write_preflight_failure(preview_dir, asset_name, manifest_path, [str(exc)])
 
     if not parts_by_id:
-        raise RuntimeError("Manifest defined 0 parts")
+        return _write_preflight_failure(preview_dir, asset_name, manifest_path, ["empty_manifest: defined 0 parts"])
+
+    for d in (models_dir, tmp_dir):
+        d.mkdir(parents=True, exist_ok=True)
 
     # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs & BVHs from actual meshes
     all_mins = [a[0] for a in aabbs.values()]
@@ -560,10 +645,7 @@ def main() -> int:
         "failures": failures,
         "warnings": warnings,
     }
-    rep_path = preview_dir / "assembly_qa_report.json"
-    rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("@@ASSEMBLY@@" + json.dumps({"verdict": verdict, "report": str(rep_path)}, ensure_ascii=False))
-    return 2 if verdict == "FAIL" else 0
+    return _write_strict_report(preview_dir, report)
 
 
 if __name__ == "__main__":

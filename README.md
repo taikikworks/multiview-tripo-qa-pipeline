@@ -29,7 +29,7 @@
 Installing from Git or a wheel bundles all 16 QA presets, 2 part-split manifests, and the synthetic benchmark directly inside the package (note: `pip install` does not unpack the repository's `examples/` folder into your current directory):
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.4"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.5"
 
 # 1. List all 16 built-in presets & 2 part-split manifests
 multiview-qa presets
@@ -95,10 +95,14 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **Session State Sharing, Mesh Contact Fields & Parent Validation (`v0.5.4`):**
-> - **Shared State Locking (`GateSession`):** Concurrent threads and independent local processes sharing the same `--state-json` file are serialized via a fixed sibling `<state>.lock` file (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) plus unique-temp-file atomic `os.replace()`. Every update reloads and validates the latest state inside the lock so incurred charges, `accounted_task_ids`, history, human decisions, and stricter `max_credits` are never overwritten (locks are local-filesystem exclusive; never hold locks across external API calls; unsubmitted future spend reservation is outside scope). Direct `save()` on a stale snapshot raises `ConcurrentStateModificationError`.
+> **Session State Sharing, Mesh Contact QA, External Meshes & Input Validation (`v0.5.5`):**
+> - **Shared State Locking (`GateSession`):** Concurrent threads and independent local processes sharing the same `--state-json` file are serialized via a fixed sibling `<state>.lock` file (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) plus unique-temp-file atomic `os.replace()`. Every update reloads and validates the latest state inside the lock so incurred charges, `accounted_task_ids`, history, human decisions, and stricter `max_credits` are never overwritten (direct `save()` on a stale snapshot raises `ConcurrentStateModificationError`).
 > - **Budget Validation & Omitted vs. `0`:** Gate, Runner, and `TripoProvider` reject negative numbers, `NaN`, `±inf`, and booleans before state mutation or API calls and preserve corrupted state files byte-for-byte (`CORRUPTED_STATE`). Under an active budget cap (including `0`), omitting `next_attempt_estimated_credits` or setting `null` halts retries (`BUDGET_EXCEEDED` / `halt_budget_unknown_cost`), whereas explicit `0` is a valid zero-cost estimate.
-> - **Exact Mesh Contact Distances & Parent Validation (`qa/assembly.py` + `blender_assemble_parts.py`):** In `Preview/assembly_qa_report.json` `contacts[]`, `gap_m` and `mesh_gap_m` report the exact triangle-mesh surface-to-surface minimum distance (used against `max_parent_gap_m`), while `aabb_gap_m` preserves the bounding-box distance separately alongside `measurement_method` and `overlap_ratio`. Manifest part IDs and `parent` references are validated before mesh creation (allowing parentless roots and child-before-parent ordering); undefined parents (e.g., `hinge_typo`), duplicates, empty IDs, or self-references fail with `verdict="FAIL"` and exit code `2`.
+> - **Parent Hierarchy, External Mesh Safety & Scale-Invariant Contacts (`qa/assembly.py` + `blender_assemble_parts.py`):**
+>   - **Parent references:** Parentless roots, multiple roots, sibling convergence, and forward references (child declared before parent) are allowed; undefined parents (e.g., `hinge_typo`), empty/duplicate IDs, self-references, and parent cycles of length ≥ 2 (including cycles disconnected from roots) fail before mesh generation (`verdict="FAIL"`, exit `2`).
+>   - **External `mesh` files:** Parts without a `mesh` key use procedural generation. When `mesh` is specified, it is resolved relative to the loaded manifest's parent directory and validated for existence, regular file type, readability, and supported extension (`.glb`, `.gltf`, `.fbx`, `.obj`, case-insensitive). Missing/invalid/corrupt meshes never fall back to procedural shapes (even if `generator` is also present) and never delete or overwrite existing `Models/` artifacts.
+>   - **Valid numeric ranges & strict JSON:** `max_parent_gap_m`, `max_z_min_abs_m`, `ground_tolerance_m`, `size_tolerance_m`, `gap_eps_m` must be finite and `>= 0`; `max_part_overlap_ratio` must be finite in `[0, 1]`; `expected_world_size_m` requires 3 finite non-negative numbers; `location_m` and `rotation_deg` accept signed finite values (booleans, `NaN`, `±inf`, and explicit `null` tolerances are rejected before evaluation). All reports use strict RFC 8259 JSON (`allow_nan=False`).
+>   - **Exact mesh contact fields:** `contacts[]` reports scale-invariant triangle-mesh surface distance in `gap_m` / `mesh_gap_m` (invariant to face subdivision and tiny triangle scale) alongside `aabb_gap_m`, `max_parent_gap_m`, `measurement_method`, and `overlap_ratio`.
 > - **Safe Blind Staging:** `stage_blind_images()` creates an exclusive per-run `blind_<unique>` subdirectory under `staging_dir` and rolls back even partially written files on copy failure without touching sources, sibling files, or prior runs.
 
 ### 2. Render 8-View Headless QA Contact Sheet
