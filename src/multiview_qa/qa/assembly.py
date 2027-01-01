@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import heapq
 import math
+import os
+import shutil
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -25,6 +28,7 @@ _REL_EPS_SQ: float = _REL_EPS * _REL_EPS
 _BARY_EPS: float = 1e-9
 
 SUPPORTED_MESH_EXTENSIONS: frozenset[str] = frozenset({".glb", ".gltf", ".fbx", ".obj"})
+SUPPORTED_GENERATORS: frozenset[str] = frozenset({"procedural_box", "procedural_cylinder"})
 
 
 # ---------------------------------------------------------------------------
@@ -37,9 +41,10 @@ def validate_finite_number(
     field_name: str,
     *,
     min_value: float | None = None,
+    exclusive_min: float | None = None,
     max_value: float | None = None,
 ) -> float:
-    """Validate that `value` is a finite number within optional [min_value, max_value].
+    """Validate that `value` is a finite number within optional bounds.
 
     Rejects None, booleans (before float coercion), NaN, +/-inf (numeric or string),
     and non-numeric strings/objects with a ValueError containing `field_name`.
@@ -65,6 +70,8 @@ def validate_finite_number(
 
     if not math.isfinite(num):
         raise ValueError(f"Invalid value for '{field_name}': must be finite, got {value!r}")
+    if exclusive_min is not None and num <= exclusive_min:
+        raise ValueError(f"Invalid value for '{field_name}': must be > {exclusive_min}, got {num}")
     if min_value is not None and num < min_value:
         raise ValueError(f"Invalid value for '{field_name}': must be >= {min_value}, got {num}")
     if max_value is not None and num > max_value:
@@ -77,6 +84,7 @@ def _validate_vec3_field(
     field_name: str,
     *,
     min_value: float | None = None,
+    exclusive_min: float | None = None,
     max_value: float | None = None,
 ) -> tuple[float, float, float]:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
@@ -84,10 +92,34 @@ def _validate_vec3_field(
             f"Invalid value for '{field_name}': expected a 3-element numeric sequence [X, Y, Z], got {value!r}"
         )
     return (
-        validate_finite_number(value[0], f"{field_name}[0]", min_value=min_value, max_value=max_value),
-        validate_finite_number(value[1], f"{field_name}[1]", min_value=min_value, max_value=max_value),
-        validate_finite_number(value[2], f"{field_name}[2]", min_value=min_value, max_value=max_value),
+        validate_finite_number(
+            value[0], f"{field_name}[0]", min_value=min_value, exclusive_min=exclusive_min, max_value=max_value
+        ),
+        validate_finite_number(
+            value[1], f"{field_name}[1]", min_value=min_value, exclusive_min=exclusive_min, max_value=max_value
+        ),
+        validate_finite_number(
+            value[2], f"{field_name}[2]", min_value=min_value, exclusive_min=exclusive_min, max_value=max_value
+        ),
     )
+
+
+def resolve_part_generator(part: Mapping[str, Any]) -> str:
+    """Resolve and validate the procedural generator for a part without an explicit `mesh`.
+
+    Uses `procedural_box` ONLY when the `generator` key is omitted. Rejects unknown strings,
+    empty/whitespace strings, None, booleans, numbers, lists, and dicts.
+    """
+    pid = str(part.get("id") or "<unknown>").strip()
+    if "generator" not in part:
+        return "procedural_box"
+    value = part["generator"]
+    if not isinstance(value, str) or value not in SUPPORTED_GENERATORS:
+        raise ValueError(
+            f"Invalid value for 'parts[{pid}].generator': {value!r} "
+            f"must be one of {sorted(SUPPORTED_GENERATORS)}"
+        )
+    return value
 
 
 def validate_qa_config(qa_cfg: Any) -> dict[str, Any]:
@@ -173,9 +205,18 @@ def validate_manifest_numeric_fields(manifest: Mapping[str, Any]) -> dict[str, A
             if not isinstance(part, Mapping):
                 continue
             pid = str(part.get("id") or f"#{idx + 1}").strip()
+            has_external_mesh = "mesh" in part
+            if not has_external_mesh:
+                try:
+                    resolve_part_generator(part)
+                except ValueError as exc:
+                    errors.append(str(exc))
             if "size_m" in part:
                 try:
-                    _validate_vec3_field(part["size_m"], f"parts[{pid}].size_m", min_value=0.0)
+                    if has_external_mesh:
+                        _validate_vec3_field(part["size_m"], f"parts[{pid}].size_m", min_value=0.0)
+                    else:
+                        _validate_vec3_field(part["size_m"], f"parts[{pid}].size_m", exclusive_min=0.0)
                 except ValueError as exc:
                     errors.append(str(exc))
             if "location_m" in part:
@@ -904,6 +945,129 @@ def validate_manifest_parts(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "part_ids": ordered_ids,
         "expected_contact_count": expected_contacts,
     }
+
+
+def validate_mesh_has_positive_area(
+    vertices: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+    part_id: str,
+) -> tuple[bool, str | None]:
+    """Verify that a mesh has at least one finite triangle with positive area (scale-invariant).
+
+    Uses the dimensionless relative cross-product test `|u x v|^2 > rel_eps^2 * |u|^2 * |v|^2`
+    so thin planar meshes with positive area pass while collinear / collapsed meshes fail.
+    Generic `build_mesh_bvh()` and `mesh_surface_distance()` still support collinear inputs.
+    """
+    if not vertices or not triangles:
+        return False, f"empty_mesh: part={part_id} has {len(vertices)} vertices and {len(triangles)} triangles"
+
+    verts: list[Vec3] = []
+    for idx, v in enumerate(vertices):
+        vec = _as_vec3(v)
+        if not _is_finite_vec3(vec):
+            return False, f"non_finite_mesh: part={part_id} vertex #{idx} has non-finite coordinate {vec}"
+        verts.append(vec)
+
+    n_verts = len(verts)
+    positive_tris = 0
+    for t_idx, tri in enumerate(triangles):
+        i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+        if not (0 <= i0 < n_verts and 0 <= i1 < n_verts and 0 <= i2 < n_verts):
+            return False, f"invalid_mesh_indices: part={part_id} triangle #{t_idx} index out of range {(i0, i1, i2)}"
+        a, b, c = verts[i0], verts[i1], verts[i2]
+        u = _sub(b, a)
+        v = _sub(c, a)
+        u2 = _dot(u, u)
+        v2 = _dot(v, v)
+        n = _cross(u, v)
+        if u2 > 0.0 and v2 > 0.0 and _dot(n, n) > _REL_EPS_SQ * u2 * v2:
+            positive_tris += 1
+
+    if positive_tris == 0:
+        return (
+            False,
+            f"degenerate_mesh: part={part_id} has 0 triangles with positive area "
+            f"(total_triangles={len(triangles)})",
+        )
+    return True, None
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def commit_staged_outputs(
+    staged_to_final: Mapping[str, tuple[Path, Path]],
+    backup_dir: Path,
+) -> dict[str, str]:
+    """Atomically move validated staged output files into their final destinations with rollback.
+
+    Verifies every staged file exists and is non-empty before modifying any final target.
+    If any `os.replace()` fails mid-commit, restores all pre-existing final files from
+    `backup_dir` and removes any newly created final files that did not exist before.
+    """
+    # 1. Pre-validate all staged files before touching any final output
+    for key, (staged, _final) in staged_to_final.items():
+        sp = Path(staged)
+        if not sp.is_file():
+            raise RuntimeError(f"Staged output '{key}' is missing: {sp}")
+        if sp.stat().st_size <= 0:
+            raise RuntimeError(f"Staged output '{key}' is empty (0 bytes): {sp}")
+
+    bdir = Path(backup_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    backups: dict[str, tuple[Path, Path]] = {}
+    newly_created: list[Path] = []
+    committed: dict[str, str] = {}
+
+    try:
+        # 2. Back up any pre-existing final files on the same filesystem
+        for key, (_staged, final) in staged_to_final.items():
+            fp = Path(final)
+            if fp.is_file():
+                bkp = bdir / f"{key}.bak"
+                shutil.copy2(fp, bkp)
+                backups[key] = (bkp, fp)
+
+        # 3. Replace final files one by one
+        for key, (staged, final) in staged_to_final.items():
+            sp = Path(staged)
+            fp = Path(final)
+            existed_before = key in backups
+            _replace_with_retry(sp, fp)
+            if not existed_before:
+                newly_created.append(fp)
+            committed[key] = str(fp)
+    except Exception:
+        # Roll back: remove newly created files and restore pre-existing backups
+        for created_p in reversed(newly_created):
+            try:
+                created_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for bkp, orig in backups.values():
+            if bkp.is_file():
+                try:
+                    _replace_with_retry(bkp, orig)
+                except OSError:
+                    try:
+                        shutil.copy2(bkp, orig)
+                    except OSError:
+                        pass
+        raise
+    finally:
+        shutil.rmtree(bdir, ignore_errors=True)
+
+    return committed
 
 
 def evaluate_assembly_geometry(

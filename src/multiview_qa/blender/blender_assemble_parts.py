@@ -17,8 +17,10 @@ import argparse
 import importlib.util
 import json
 import math
+import shutil
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,9 @@ evaluate_assembly_geometry = _asm_qa.evaluate_assembly_geometry
 validate_manifest_parts = _asm_qa.validate_manifest_parts
 validate_manifest_numeric_fields = _asm_qa.validate_manifest_numeric_fields
 validate_manifest_meshes = _asm_qa.validate_manifest_meshes
+validate_mesh_has_positive_area = _asm_qa.validate_mesh_has_positive_area
+resolve_part_generator = _asm_qa.resolve_part_generator
+commit_staged_outputs = _asm_qa.commit_staged_outputs
 build_mesh_bvh = _asm_qa.build_mesh_bvh
 evaluate_part_contact = _asm_qa.evaluate_part_contact
 
@@ -249,15 +254,29 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
     if not isinstance(ret, set) or "FINISHED" not in ret:
         raise MeshImportError(f"mesh_import_failed: part={pid} mesh={mesh_spec} reason=importer_returned({ret!r})")
 
-    new_meshes = [o for o in bpy.context.scene.objects if o not in before and o.type == "MESH"]
+    new_objects = [o for o in bpy.context.scene.objects if o not in before]
+    new_meshes = [o for o in new_objects if o.type == "MESH"]
     if not new_meshes:
         raise MeshImportError(f"mesh_import_failed: part={pid} mesh={mesh_spec} reason=no_mesh_objects_imported")
 
+    # Snapshot every imported mesh's full world matrix BEFORE decoupling shared datablocks or clearing parents
+    bpy.context.view_layer.update()
+    snapshots = [(m, m.matrix_world.copy()) for m in new_meshes]
     bpy.ops.object.select_all(action="DESELECT")
-    for m in new_meshes:
-        m.data.transform(m.matrix_world.copy())
+    for m, world in snapshots:
+        if m.data is not None and m.data.users > 1:
+            m.data = m.data.copy()
+        m.parent = None
+        m.data.transform(world)
         m.matrix_world = Matrix.Identity(4)
         m.select_set(True)
+    bpy.context.view_layer.update()
+
+    # Remove auxiliary non-mesh parent empties imported alongside the meshes
+    for extra in new_objects:
+        if extra.type != "MESH":
+            bpy.data.objects.remove(extra, do_unlink=True)
+
     bpy.context.view_layer.objects.active = new_meshes[0]
     if len(new_meshes) > 1:
         bpy.ops.object.join()
@@ -269,12 +288,12 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
 def generate_procedural_part(part: dict[str, Any]) -> bpy.types.Object:
     pid = str(part["id"]).strip()
     sx, sy, sz = [float(v) for v in part.get("size_m", [0.1, 0.1, 0.1])]
-    gen = str(part.get("generator", "procedural_box"))
+    gen = resolve_part_generator(part)
     if gen == "procedural_cylinder":
         bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.5, depth=1.0, location=(0, 0, 0))
         ob = bpy.context.active_object
         ob.data.transform(Matrix.Diagonal((sx, sy, sz, 1.0)))
-    else:
+    elif gen == "procedural_box":
         bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
         ob = bpy.context.active_object
         ob.data.transform(Matrix.Diagonal((sx, sy, sz, 1.0)))
@@ -286,6 +305,8 @@ def generate_procedural_part(part: dict[str, Any]) -> bpy.types.Object:
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(ob.data)
             bm.free()
+    else:
+        raise ValueError(f"Unsupported procedural generator for part '{pid}': {gen!r}")
     ob.name = pid
     if "material" in part and part["material"] is not None:
         ob.data.materials.clear()
@@ -472,6 +493,8 @@ def main() -> int:
             pid = str(part["id"]).strip()
             ob = create_part_object(part, resolved_meshes)
             parts_by_id[pid] = ob
+            if len(ob.data.vertices) == 0:
+                raise MeshImportError(f"empty_mesh: part={pid} has 0 vertices")
             aabbs[pid] = world_aabb(ob)
     except MeshImportError as exc:
         # Abort before exporting so existing Models/ artifacts are never overwritten
@@ -479,9 +502,6 @@ def main() -> int:
 
     if not parts_by_id:
         return _write_preflight_failure(preview_dir, asset_name, manifest_path, ["empty_manifest: defined 0 parts"])
-
-    for d in (models_dir, tmp_dir):
-        d.mkdir(parents=True, exist_ok=True)
 
     # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs & BVHs from actual meshes
     all_mins = [a[0] for a in aabbs.values()]
@@ -500,12 +520,17 @@ def main() -> int:
     failures: list[str] = []
     warnings: list[str] = []
     contacts: list[dict[str, Any]] = []
+    total_tris = 0
 
-    # Build reusable per-part triangle BVH once from final world-space vertices
+    # Extract final world-space triangles, verify positive area, and build reusable per-part BVH once
     bvh_errors: dict[str, str] = {}
     for pid, ob in parts_by_id.items():
         try:
             verts, tris = extract_world_mesh(ob)
+            total_tris += len(tris)
+            area_ok, area_err = validate_mesh_has_positive_area(verts, tris, pid)
+            if not area_ok and area_err is not None:
+                failures.append(area_err)
             part_bvhs[pid] = build_mesh_bvh(verts, tris)
         except Exception as exc:
             bvh_errors[pid] = str(exc)
@@ -555,78 +580,9 @@ def main() -> int:
     geom_qa = evaluate_assembly_geometry(post_aabbs_tuples, qa_cfg)
     failures.extend(geom_qa["failures"])
 
-    # Export assembled GLB & Static FBX
-    bpy.ops.object.select_all(action="DESELECT")
-    total_tris = 0
-    for ob in parts_by_id.values():
-        ob.select_set(True)
-        ob.data.calc_loop_triangles()
-        total_tris += len(ob.data.loop_triangles)
-    bpy.context.view_layer.objects.active = next(iter(parts_by_id.values()))
-
-    glb_out = models_dir / f"{asset_name}_Assembled.glb"
-    fbx_out = models_dir / f"{asset_name}_Assembled.fbx"
-    bpy.ops.export_scene.gltf(filepath=str(glb_out), export_format="GLB", use_selection=True, export_yup=True)
-    bpy.ops.export_scene.fbx(filepath=str(fbx_out), use_selection=True, axis_forward="-Z", axis_up="Y")
-
-    # Render 4-view assembly preview
-    scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
-    scene.cycles.samples = args.qa_samples
-    scene.cycles.use_denoising = True
-    scene.render.resolution_x = scene.render.resolution_y = args.qa_res
-    scene.render.image_settings.file_format = "PNG"
-    scene.render.image_settings.color_mode = "RGB"
-    world = bpy.data.worlds.new("AsmWorld")
-    scene.world = world
-    bg = next(n for n in world.node_tree.nodes if n.type == "BACKGROUND")
-    bg.inputs["Color"].default_value = (0.82, 0.84, 0.86, 1.0)
-    bg.inputs["Strength"].default_value = 0.55
-
-    dims = g_max - g_min
-    center = (g_min + g_max) * 0.5
-    md = max(dims.x, dims.y, dims.z, 0.05)
-    for lname, dv, e_mul in [("Key", (1.2, -1.4, 1.5), 140.0), ("Fill", (-1.4, -1.0, 1.1), 80.0)]:
-        ld = bpy.data.lights.new(lname, type="AREA")
-        ld.size = md * 1.3
-        ld.energy = e_mul * (md ** 2)
-        lo = bpy.data.objects.new(lname, ld)
-        bpy.context.collection.objects.link(lo)
-        lo.location = center + Vector(dv) * md
-        lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
-
-    cam_d = bpy.data.cameras.new("AsmCam")
-    cam_d.clip_start = 0.001
-    cam_o = bpy.data.objects.new("AsmCam", cam_d)
-    bpy.context.collection.objects.link(cam_o)
-    scene.camera = cam_o
-
-    tiles: list[Path] = []
-    for vn, ct, dv in [
-        ("front", "ORTHO", Vector((0, -1, 0))),
-        ("side", "ORTHO", Vector((1, 0, 0))),
-        ("top", "ORTHO", Vector((0, 0, 1))),
-        ("hero", "PERSP", Vector((0.75, -1.0, 0.55)).normalized()),
-    ]:
-        cam_d.type = ct
-        if ct == "ORTHO":
-            cam_d.ortho_scale = md * 1.22
-            loc = center + dv * (md * 2.5)
-        else:
-            cam_d.lens = 50.0
-            loc = center + dv * (md * 1.85)
-        up = Vector((0, 1, 0)) if vn == "top" else Vector((0, 0, 1))
-        aim_cam(cam_o, loc, center, up)
-        out_p = tmp_dir / f"asm_{vn}.png"
-        scene.render.filepath = str(out_p)
-        bpy.ops.render.render(write_still=True)
-        tiles.append(out_p)
-    preview_sheet = preview_dir / "assembly_4view.png"
-    save_grid(tiles, preview_sheet, cols=2, rows=2)
-
+    # Determine final QA verdict BEFORE exporting or touching any accepted Models/ / Preview/ outputs
     verdict = "FAIL" if failures else ("WARN" if warnings else "PASS")
-    report = {
+    report: dict[str, Any] = {
         "verdict": verdict,
         "asset_name": asset_name,
         "manifest": str(manifest_path),
@@ -638,13 +594,125 @@ def main() -> int:
         "part_qa_checks": geom_qa["checks"],
         "contacts": contacts,
         "outputs": {
-            "glb": str(glb_out),
-            "fbx": str(fbx_out),
-            "preview_sheet": str(preview_sheet),
+            "glb": None,
+            "fbx": None,
+            "preview_sheet": None,
         },
         "failures": failures,
         "warnings": warnings,
     }
+    if verdict == "FAIL":
+        # Preserve any previously accepted Models/ and Preview/ outputs; write only the new QA report
+        return _write_strict_report(preview_dir, report)
+
+    # Export GLB, FBX & 4-view preview into a same-filesystem staging dir, then commit atomically with rollback
+    glb_out = models_dir / f"{asset_name}_Assembled.glb"
+    fbx_out = models_dir / f"{asset_name}_Assembled.fbx"
+    preview_sheet = preview_dir / "assembly_4view.png"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stage_root = Path(tempfile.mkdtemp(prefix="_stage_asm_", dir=out_dir))
+    stage_models = stage_root / "Models"
+    stage_preview = stage_root / "Preview"
+    stage_tmp = stage_root / "tiles"
+    stage_backup = stage_root / "backup"
+    for d in (stage_models, stage_preview, stage_tmp):
+        d.mkdir(parents=True, exist_ok=True)
+
+    stage_glb = stage_models / f"{asset_name}_Assembled.glb"
+    stage_fbx = stage_models / f"{asset_name}_Assembled.fbx"
+    stage_sheet = stage_preview / "assembly_4view.png"
+
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        for ob in parts_by_id.values():
+            ob.select_set(True)
+        bpy.context.view_layer.objects.active = next(iter(parts_by_id.values()))
+
+        ret_glb = bpy.ops.export_scene.gltf(
+            filepath=str(stage_glb), export_format="GLB", use_selection=True, export_yup=True
+        )
+        if not isinstance(ret_glb, set) or "FINISHED" not in ret_glb:
+            raise RuntimeError(f"GLB exporter did not finish cleanly: {ret_glb!r}")
+
+        ret_fbx = bpy.ops.export_scene.fbx(
+            filepath=str(stage_fbx), use_selection=True, axis_forward="-Z", axis_up="Y"
+        )
+        if not isinstance(ret_fbx, set) or "FINISHED" not in ret_fbx:
+            raise RuntimeError(f"FBX exporter did not finish cleanly: {ret_fbx!r}")
+
+        # Render 4-view assembly preview into staging directory
+        scene = bpy.context.scene
+        scene.render.engine = "CYCLES"
+        scene.cycles.device = "CPU"
+        scene.cycles.samples = args.qa_samples
+        scene.cycles.use_denoising = True
+        scene.render.resolution_x = scene.render.resolution_y = args.qa_res
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.image_settings.color_mode = "RGB"
+        world = bpy.data.worlds.new("AsmWorld")
+        scene.world = world
+        bg = next(n for n in world.node_tree.nodes if n.type == "BACKGROUND")
+        bg.inputs["Color"].default_value = (0.82, 0.84, 0.86, 1.0)
+        bg.inputs["Strength"].default_value = 0.55
+
+        dims = g_max - g_min
+        center = (g_min + g_max) * 0.5
+        md = max(dims.x, dims.y, dims.z, 0.05)
+        for lname, dv, e_mul in [("Key", (1.2, -1.4, 1.5), 140.0), ("Fill", (-1.4, -1.0, 1.1), 80.0)]:
+            ld = bpy.data.lights.new(lname, type="AREA")
+            ld.size = md * 1.3
+            ld.energy = e_mul * (md ** 2)
+            lo = bpy.data.objects.new(lname, ld)
+            bpy.context.collection.objects.link(lo)
+            lo.location = center + Vector(dv) * md
+            lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
+
+        cam_d = bpy.data.cameras.new("AsmCam")
+        cam_d.clip_start = 0.001
+        cam_o = bpy.data.objects.new("AsmCam", cam_d)
+        bpy.context.collection.objects.link(cam_o)
+        scene.camera = cam_o
+
+        tiles: list[Path] = []
+        for vn, ct, dv in [
+            ("front", "ORTHO", Vector((0, -1, 0))),
+            ("side", "ORTHO", Vector((1, 0, 0))),
+            ("top", "ORTHO", Vector((0, 0, 1))),
+            ("hero", "PERSP", Vector((0.75, -1.0, 0.55)).normalized()),
+        ]:
+            cam_d.type = ct
+            if ct == "ORTHO":
+                cam_d.ortho_scale = md * 1.22
+                loc = center + dv * (md * 2.5)
+            else:
+                cam_d.lens = 50.0
+                loc = center + dv * (md * 1.85)
+            up = Vector((0, 1, 0)) if vn == "top" else Vector((0, 0, 1))
+            aim_cam(cam_o, loc, center, up)
+            out_p = stage_tmp / f"asm_{vn}.png"
+            scene.render.filepath = str(out_p)
+            bpy.ops.render.render(write_still=True)
+            tiles.append(out_p)
+        save_grid(tiles, stage_sheet, cols=2, rows=2)
+
+        committed = commit_staged_outputs(
+            {
+                "glb": (stage_glb, glb_out),
+                "fbx": (stage_fbx, fbx_out),
+                "preview_sheet": (stage_sheet, preview_sheet),
+            },
+            backup_dir=stage_backup,
+        )
+        report["outputs"] = committed
+    except Exception as exc:
+        report["verdict"] = "FAIL"
+        report["failures"].append(f"export_commit_failed: {exc}")
+        report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
+        return _write_strict_report(preview_dir, report)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+
     return _write_strict_report(preview_dir, report)
 
 

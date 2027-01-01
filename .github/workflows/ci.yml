@@ -88,12 +88,15 @@ jobs:
           from multiview_qa.providers import get_provider
           from multiview_qa.qa.assembly import (
             build_mesh_bvh,
+            commit_staged_outputs,
             evaluate_assembly_geometry,
             evaluate_part_contact,
             mesh_surface_distance,
+            resolve_part_generator,
             validate_manifest_meshes,
             validate_manifest_numeric_fields,
             validate_manifest_parts,
+            validate_mesh_has_positive_area,
           )
           from multiview_qa.qa.gate import GateSession
 
@@ -134,6 +137,16 @@ jobs:
           sub_bvh = build_mesh_bvh(v_sub, [(0,3,5),(3,1,4),(5,4,2),(3,4,5)])
           prb_bvh = build_mesh_bvh([(.0002,.0002,.008),(.0003,.0002,.008),(.0002,.0003,.008)], [(0,1,2)])
           assert abs(mesh_surface_distance(sub_bvh, prb_bvh) - 0.008) <= 1e-9
+
+          # Verify v0.5.6 strict generator, positive procedural size_m, and degenerate mesh check
+          bad_gen = validate_manifest_numeric_fields({"parts": [{"id": "hinge", "generator": "procedural_cylindr"}]})
+          assert not bad_gen["ok"] and "procedural_cylindr" in " ".join(bad_gen["errors"]), bad_gen
+          bad_sz = validate_manifest_numeric_fields({"parts": [{"id": "tp", "size_m": [0, 0.1, 0.01]}]})
+          assert not bad_sz["ok"] and "size_m" in " ".join(bad_sz["errors"]), bad_sz
+          ok_deg, err_deg = validate_mesh_has_positive_area([(0,0,0),(0.02,0,0),(0.03,0,0)], [(0,1,2)], "linepart")
+          assert (not ok_deg) and "linepart" in (err_deg or ""), (ok_deg, err_deg)
+          ok_pln, _ = validate_mesh_has_positive_area([(0,0,0),(0.02,0,0),(0,0.03,0)], [(0,1,2)], "panel")
+          assert ok_pln
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"

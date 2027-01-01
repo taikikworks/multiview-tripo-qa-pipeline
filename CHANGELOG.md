@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.6] - 2027-01-01
+
+### Fixed
+- **Shared-Mesh & Parent-Hierarchy Placement Preservation (`blender/blender_assemble_parts.py`):**
+  - `import_required_mesh()` now snapshots each newly imported mesh object's `matrix_world.copy()` after `view_layer.update()`, decouples shared mesh datablocks (`if m.data.users > 1: m.data = m.data.copy()`), clears parent links before baking world transforms once into vertices, removes imported non-mesh parent empties, and joins only the newly imported meshes. Restores exact `110 mm` width across QA, GLB, and FBX for shared-mesh multi-node GLBs and rotated/translated parent hierarchies.
+- **Accepted Artifact Protection on Geometry QA `FAIL` & Staged Atomic Commit (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Moved triangle counting, mesh area checks, parent-child contact checks, geometry checks, and final `verdict` evaluation *before* GLB/FBX export and preview rendering.
+  - On `verdict="FAIL"`, writes the complete measured `Preview/assembly_qa_report.json` (retaining `part_count`, `total_triangles`, `dimensions_m`, `contacts`, `failures`) with `outputs={"glb": null, "fbx": null, "preview_sheet": null}` and exit code `2`, never touching or creating `Models/` or `Preview/assembly_4view.png`.
+  - On `PASS` / `WARN`, exports all 3 artifacts into a same-filesystem staging directory, validates exporter return status and non-zero file sizes, and commits via `commit_staged_outputs()` with automatic backup/rollback on partial replacement failure.
+- **Zero-Dimension Procedural Solids & Area-Zero Degenerate Mesh Rejection (`qa/assembly.py`, `part_split.py`, `blender/blender_assemble_parts.py`):**
+  - Procedural parts (without an explicit `mesh`) now require all 3 `size_m` components to be finite and strictly `> 0`, rejecting `[0, 0, 0]` and single-axis zeros before generation while preserving small positive dimensions, `bevel_m=0`, zero QA tolerances, and signed rotations.
+  - Added `validate_mesh_has_positive_area()` using the dimensionless relative cross-product test `|u × v|² > rel_eps² |u|² |v|²`; rejects empty and collinear area-zero meshes (e.g., `line.obj` -> `degenerate_mesh`) while accepting thin planar meshes with positive area (`flat.obj`) and keeping `build_mesh_bvh()` / `mesh_surface_distance()` measurable on collinear triangles.
+- **Strict Generator Resolution (`qa/assembly.py`, `part_split.py`, `blender/blender_assemble_parts.py`):**
+  - Added `SUPPORTED_GENERATORS = frozenset({"procedural_box", "procedural_cylinder"})` and `resolve_part_generator()`. Uses `procedural_box` only when `generator` is omitted; rejects typos (e.g., `procedural_cylindr`), empty/whitespace strings, `null`, booleans, numbers, lists, and dicts before mesh generation with part ID, field name, and value.
+
+### Added
+- Added formal regression suite `tests/test_v056_fixes.py` covering shared-mesh & rotated-parent GLB assembly, `commit_staged_outputs()` export-failure & mid-replace rollback, zero-dimension/degenerate-mesh rejection, and strict generator validation.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` assertions for wheel and sdist installs to check strict generator validation, positive `size_m`, and degenerate vs. planar mesh area detection.
+
 ## [0.5.5] - 2027-01-01
 
 ### Fixed
