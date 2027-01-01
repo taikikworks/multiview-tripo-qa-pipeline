@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.8] - 2027-01-02
+
+### Fixed
+- **Rotation-Invariant Zero-Area Face Pruning & Export Vertex Bound Consistency (`blender/blender_assemble_parts.py`):**
+  - Added `prune_degenerate_mesh_geometry()` via `bmesh` (using the shared scale-invariant relative positive-area predicate `_triangle_has_positive_area()`) to remove zero-area degenerate faces and orphaned loose edges/vertices *before* baking `world` / placement rotations (and re-check after baking `world` transforms) while preserving UVs, materials, smooth shading, and customdata layers on valid faces.
+  - Prevents 32-bit float rotation rounding from turning collinear zero-area faces into tiny nonzero triangles (`~8.53e-8 mm²`): rotated assemblies (`0°`, `17°`, `30°`, `45°`) keep exact `40 mm` `mesh_gap_m` (`FAIL`, exit `2`), rotated pure-line inputs (`line_17`) fail as `degenerate_mesh`, and exported GLB/FBX vertex bounds match effective QA dimensions (`20.0 mm`, `triangle_count = 1` on `with_outlier` instead of `1,200 mm`).
+- **4-File Atomic Commit Including `Preview/assembly_qa_report.json` (`blender/blender_assemble_parts.py`):**
+  - Staged the validated success `assembly_qa_report.json` alongside GLB, FBX, and `assembly_4view.png` inside a single `commit_staged_outputs()` transaction (keeping the 3-key `report["outputs"]` schema unchanged). If replacing the report fails, all pre-existing accepted `Models/` and `Preview/` files are rolled back byte-for-byte before recording the `FAIL` report (exit `2`, `outputs = null`, zero leftover `.bak` files).
+- **Destination-Anchored Cross-Process Commit Lock Independent of `TEMP`/`TMP`/`TMPDIR` (`qa/assembly.py`):**
+  - Updated `_resolve_commit_lock_path()` and `output_commit_lock()` to anchor the lock file directly to the destination path (`<target_dir.parent>/.<target_dir.name>.multiview_qa_publish.lock`, falling back to `<target_dir>/.multiview_qa_publish.lock` only if the parent directory is read-only) instead of `tempfile.gettempdir()`.
+  - Independent processes using separate per-job `TEMP`/`TMP`/`TMPDIR` directories targeting the same output folder now serialize reliably on the exact same lock without polluting the destination directory.
+
+### Added
+- Added formal regression and property-based invariant test suite `tests/test_v058_fixes.py` covering 3D rotation & translation invariance across 25 orientations, every-stage failure rollback across 4-file commits, environment-independent lock path invariance & cross-process per-job `TEMP` serialization, rotated Blender gap/line checks, report-save failure rollback, and exported GLB/FBX vertex bound consistency.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` assertions for wheel and sdist installs to verify destination-anchored lock path invariance across distinct `TEMP`/`TMP`/`TMPDIR` values.
+
 ## [0.5.7] - 2027-01-02
 
 ### Fixed

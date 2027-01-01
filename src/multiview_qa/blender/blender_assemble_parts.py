@@ -54,6 +54,7 @@ validate_manifest_numeric_fields = _asm_qa.validate_manifest_numeric_fields
 validate_manifest_meshes = _asm_qa.validate_manifest_meshes
 validate_mesh_has_positive_area = _asm_qa.validate_mesh_has_positive_area
 filter_positive_area_triangles = _asm_qa.filter_positive_area_triangles
+_triangle_has_positive_area = _asm_qa._triangle_has_positive_area
 resolve_part_generator = _asm_qa.resolve_part_generator
 commit_staged_outputs = _asm_qa.commit_staged_outputs
 output_commit_lock = _asm_qa.output_commit_lock
@@ -236,6 +237,52 @@ def make_material(name: str, spec: dict[str, Any]) -> bpy.types.Material:
     return mat
 
 
+def _bmesh_face_has_positive_area(face: bmesh.types.BMFace) -> bool:
+    """Return True iff a bmesh polygon has strictly positive area (dimensionless scale-invariant test)."""
+    pts = [(v.co.x, v.co.y, v.co.z) for v in face.verts]
+    n = len(pts)
+    if n < 3:
+        return False
+    if n == 3:
+        return _triangle_has_positive_area(pts[0], pts[1], pts[2])
+    p0 = pts[0]
+    for i in range(1, n - 1):
+        if _triangle_has_positive_area(p0, pts[i], pts[i + 1]):
+            return True
+    for i in range(n):
+        if _triangle_has_positive_area(pts[i], pts[(i + 1) % n], pts[(i + 2) % n]):
+            return True
+    return False
+
+
+def prune_degenerate_mesh_geometry(mesh_data: bpy.types.Mesh) -> tuple[int, int]:
+    """Remove zero-area degenerate faces and orphaned loose edges/vertices via bmesh.
+
+    Preserves UVs, materials, smooth shading, and customdata layers on all valid faces.
+    Returns `(pruned_face_count, remaining_face_count)`. Leaves clean meshes untouched.
+    """
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh_data)
+        deg_faces = [f for f in bm.faces if not _bmesh_face_has_positive_area(f)]
+        pruned_faces = len(deg_faces)
+        if deg_faces:
+            bmesh.ops.delete(bm, geom=deg_faces, context="FACES")
+        loose_edges = [e for e in bm.edges if len(e.link_faces) == 0]
+        if loose_edges:
+            bmesh.ops.delete(bm, geom=loose_edges, context="EDGES")
+        loose_verts = [v for v in bm.verts if len(v.link_faces) == 0]
+        if loose_verts:
+            bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
+        remaining = len(bm.faces)
+        if pruned_faces > 0 or loose_edges or loose_verts:
+            bm.to_mesh(mesh_data)
+            mesh_data.update()
+        return pruned_faces, remaining
+    finally:
+        bm.free()
+
+
 def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.types.Object:
     """Import an explicitly specified external mesh file; never fall back to procedural primitives."""
     before = set(bpy.context.scene.objects)
@@ -266,11 +313,20 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
     bpy.context.view_layer.update()
     snapshots = [(m, m.matrix_world.copy()) for m in new_meshes]
     bpy.ops.object.select_all(action="DESELECT")
+    total_pruned_deg = 0
     for m, world in snapshots:
         if m.data is not None and m.data.users > 1:
             m.data = m.data.copy()
         m.parent = None
+        # Prune local-space zero-area faces BEFORE baking world/placement rotations so float32
+        # rotation rounding can never turn a collinear zero-area triangle into a nonzero face,
+        # and so exported GLB/FBX vertex bounds match effective QA geometry.
+        pruned_pre, _ = prune_degenerate_mesh_geometry(m.data)
+        total_pruned_deg += pruned_pre
         m.data.transform(world)
+        # Re-check after baking world transform in case a singular scale collapsed valid faces.
+        pruned_post, _ = prune_degenerate_mesh_geometry(m.data)
+        total_pruned_deg += pruned_post
         # Negative-determinant transforms (e.g. mirrored scale [-1, 1, 1]) invert triangle winding.
         # Flip polygon loop order immediately so outward-facing meshes stay outward-facing.
         if world.to_3x3().determinant() < 0.0:
@@ -294,6 +350,12 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
         bpy.ops.object.join()
     ob = bpy.context.view_layer.objects.active
     ob.name = pid
+    if len(ob.data.polygons) == 0:
+        raise MeshImportError(
+            f"degenerate_mesh: part={pid} has 0 triangles with positive area "
+            f"(pruned_degenerate_faces={total_pruned_deg})"
+        )
+    ob["__mvqa_pruned_degenerate_faces"] = int(total_pruned_deg)
     return ob
 
 
@@ -581,9 +643,11 @@ def main() -> int:
                 bvh_errors[pid] = area_err
                 continue
             pos_tris, deg_count = filter_positive_area_triangles(verts, tris)
-            if deg_count > 0:
+            pruned_pre = int(ob.get("__mvqa_pruned_degenerate_faces", 0))
+            total_excluded = pruned_pre + deg_count
+            if total_excluded > 0:
                 warnings.append(
-                    f"degenerate_triangles_excluded: part={pid} excluded={deg_count} positive={len(pos_tris)}"
+                    f"degenerate_triangles_excluded: part={pid} excluded={total_excluded} positive={len(pos_tris)}"
                 )
             part_bvhs[pid] = build_mesh_bvh(verts, pos_tris)
         except Exception as exc:
@@ -751,29 +815,48 @@ def main() -> int:
             tiles.append(out_p)
         save_grid(tiles, stage_sheet, cols=2, rows=2)
 
+        # Stage the success QA report alongside GLB, FBX & preview sheet so all 4 files
+        # commit together under one rollback transaction; if saving the report fails, all
+        # pre-existing Models/ and Preview/ files are restored before recording a FAIL report.
+        rep_out = preview_dir / "assembly_qa_report.json"
+        stage_report = stage_preview / "assembly_qa_report.json"
+        report["outputs"] = {
+            "glb": str(glb_out),
+            "fbx": str(fbx_out),
+            "preview_sheet": str(preview_sheet),
+        }
+        serialized_ok = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        stage_report.write_text(serialized_ok, encoding="utf-8")
+
         with output_commit_lock(out_dir):
-            committed = commit_staged_outputs(
+            commit_staged_outputs(
                 {
                     "glb": (stage_glb, glb_out),
                     "fbx": (stage_fbx, fbx_out),
                     "preview_sheet": (stage_sheet, preview_sheet),
+                    "qa_report": (stage_report, rep_out),
                 },
                 backup_dir=stage_backup,
                 acquire_lock=False,
             )
-            report["outputs"] = committed
-            return _write_strict_report(preview_dir, report)
+            print(
+                "@@ASSEMBLY@@"
+                + json.dumps({"verdict": report["verdict"], "report": str(rep_out)}, ensure_ascii=False, allow_nan=False)
+            )
+            return 0
     except RollbackIncompleteError as exc:
         preserved_backup_dir = exc.preserved_backup_dir
         report["verdict"] = "FAIL"
         report["failures"].append(f"export_rollback_incomplete: {exc}")
         report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
-        return _write_strict_report(preview_dir, report)
+        with output_commit_lock(out_dir):
+            return _write_strict_report(preview_dir, report)
     except Exception as exc:
         report["verdict"] = "FAIL"
         report["failures"].append(f"export_commit_failed: {exc}")
         report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
-        return _write_strict_report(preview_dir, report)
+        with output_commit_lock(out_dir):
+            return _write_strict_report(preview_dir, report)
     finally:
         if preserved_backup_dir is None:
             shutil.rmtree(stage_root, ignore_errors=True)

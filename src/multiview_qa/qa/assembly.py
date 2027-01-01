@@ -11,6 +11,7 @@ import heapq
 import math
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -651,7 +652,13 @@ class MeshBVH:
 
 
 def _triangle_has_positive_area(a: Vec3, b: Vec3, c: Vec3) -> bool:
-    """Return True iff triangle (a, b, c) has strictly positive area under a dimensionless scale-invariant check."""
+    """Return True iff triangle (a, b, c) has strictly positive area under a scale-invariant check.
+
+    Combines the dimensionless angle criterion `|u x v|^2 > rel_eps^2 * |u|^2 * |v|^2` with a
+    coordinate-scale floating-point error bound `2 * (32 * eps_f64 * M)^2 * (|u|^2 + |v|^2)`
+    (both L^4 and homogeneous of degree 4) so collinear triangles remain degenerate even after
+    arbitrary 3D rotations and large translations without rejecting tiny valid triangles.
+    """
     u = _sub(b, a)
     v = _sub(c, a)
     u2 = _dot(u, u)
@@ -659,7 +666,15 @@ def _triangle_has_positive_area(a: Vec3, b: Vec3, c: Vec3) -> bool:
     if u2 <= 0.0 or v2 <= 0.0:
         return False
     n = _cross(u, v)
-    return _dot(n, n) > _REL_EPS_SQ * u2 * v2
+    n2 = _dot(n, n)
+    coord_scale = max(
+        abs(a[0]), abs(a[1]), abs(a[2]),
+        abs(b[0]), abs(b[1]), abs(b[2]),
+        abs(c[0]), abs(c[1]), abs(c[2]),
+    )
+    delta = 32.0 * sys.float_info.epsilon * coord_scale
+    tol_sq = max(_REL_EPS_SQ * u2 * v2, 2.0 * delta * delta * (u2 + v2))
+    return n2 > tol_sq
 
 
 def filter_positive_area_triangles(
@@ -1085,9 +1100,13 @@ def _get_commit_thread_lock(lock_key: str) -> threading.Lock:
 def _resolve_commit_lock_path(target_dir: Path, lock_path: Path | None = None) -> Path:
     if lock_path is not None:
         return Path(lock_path).resolve()
-    canonical = os.path.normcase(str(Path(target_dir).resolve()))
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    return Path(tempfile.gettempdir()) / "multiview_qa_publish_locks" / f"{digest}.lock"
+    resolved = Path(target_dir).resolve()
+    # Anchor the lock file directly to the destination path rather than TEMP/TMP/TMPDIR
+    # so independent processes with separate temp directories always share the exact same lock,
+    # while keeping `target_dir` itself free of dotfiles whenever its parent is writable.
+    if resolved.parent != resolved and resolved.name:
+        return resolved.parent / f".{resolved.name}.multiview_qa_publish.lock"
+    return resolved / ".multiview_qa_publish.lock"
 
 
 def _common_destination_dir(staged_to_final: Mapping[str, tuple[Path, Path]]) -> Path:
@@ -1109,11 +1128,26 @@ def output_commit_lock(
 ) -> Iterator[Path]:
     """Cross-process + multi-thread exclusive lock serializing output publication to `target_dir`.
 
-    Stores the lock file outside `target_dir` (keyed by canonical destination path) so it never
-    pollutes output directories and never blocks `os.replace()` on Windows or POSIX.
+    Anchors the lock file to `target_dir` (sibling file in `target_dir.parent`, falling back to
+    `target_dir/.multiview_qa_publish.lock` only if `target_dir.parent` is not writable) so
+    processes with different TEMP/TMP/TMPDIR directories serialize reliably on the exact same lock.
     """
-    lpath = _resolve_commit_lock_path(target_dir, lock_path=lock_path)
-    lpath.parent.mkdir(parents=True, exist_ok=True)
+    resolved_target = Path(target_dir).resolve()
+    lpath = _resolve_commit_lock_path(resolved_target, lock_path=lock_path)
+
+    def _open_lock_fd(path: Path) -> tuple[Path, int]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path, os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+
+    # Probe openability first when parent may be read-only (falls back inside target_dir, never TEMP)
+    if lock_path is None and lpath.parent != resolved_target:
+        try:
+            lpath.parent.mkdir(parents=True, exist_ok=True)
+            probe_fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(probe_fd)
+        except PermissionError:
+            lpath = resolved_target / ".multiview_qa_publish.lock"
+
     lock_key = os.path.normcase(str(lpath))
     tlock = _get_commit_thread_lock(lock_key)
 
@@ -1127,7 +1161,7 @@ def output_commit_lock(
     fd: int | None = None
     os_locked = False
     try:
-        fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+        lpath, fd = _open_lock_fd(lpath)
         if os.name == "nt":
             if os.fstat(fd).st_size == 0:
                 os.lseek(fd, 0, os.SEEK_SET)

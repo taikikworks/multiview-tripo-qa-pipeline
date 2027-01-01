@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multiview-tripo-qa-pipeline"
-version = "0.5.7"
+version = "0.5.8"
 description = "Multi-Agent QA-gated Multi-View -> Tripo3D -> Blender 5.2+ Game-Ready FBX/GLB 3D asset pipeline and quantitative 3D QA toolkit"
 readme = "README.md"
 license = {text = "MIT"}

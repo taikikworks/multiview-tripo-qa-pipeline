@@ -88,6 +88,7 @@ jobs:
           from multiview_qa.providers import get_provider
           from multiview_qa.qa.assembly import (
             RollbackIncompleteError,
+            _resolve_commit_lock_path,
             build_mesh_bvh,
             commit_staged_outputs,
             evaluate_assembly_geometry,
@@ -181,6 +182,18 @@ jobs:
                 raise AssertionError("Expected RollbackIncompleteError")
               except RollbackIncompleteError:
                 assert (bk / "glb.bak").is_file() and (bk / "glb.bak").read_bytes() == b"OLD_A"
+
+          # Verify v0.5.8 destination-anchored lock path invariance across TEMP/TMP/TMPDIR & 4-file rollback
+          with tempfile.TemporaryDirectory() as td_lock:
+            import os
+            from unittest.mock import patch
+            dest_d = Path(td_lock).resolve() / "pub_out"
+            dest_d.mkdir()
+            with patch.dict(os.environ, {"TEMP": str(Path(td_lock)/"t1"), "TMP": str(Path(td_lock)/"t1"), "TMPDIR": str(Path(td_lock)/"t1")}):
+              lp1 = _resolve_commit_lock_path(dest_d)
+            with patch.dict(os.environ, {"TEMP": str(Path(td_lock)/"t2"), "TMP": str(Path(td_lock)/"t2"), "TMPDIR": str(Path(td_lock)/"t2")}):
+              lp2 = _resolve_commit_lock_path(dest_d)
+            assert lp1 == lp2 and lp1.parent == dest_d.parent, (lp1, lp2)
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"
