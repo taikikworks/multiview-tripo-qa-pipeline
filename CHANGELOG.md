@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.7] - 2027-01-02
+
+### Fixed
+- **Zero-Area Degenerate Triangle Exclusion from Contact QA (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `filter_positive_area_triangles()` and `build_mesh_bvh(..., ignore_degenerate=True)` using the dimensionless relative positive-area criterion (`|u × v|² > rel_eps² |u|² |v|²`), while keeping default `build_mesh_bvh(..., ignore_degenerate=False)` backward-compatible for generic collinear callers.
+  - `blender_assemble_parts.py` now builds per-part contact BVHs and post-grounding AABBs strictly from positive-area triangles (emitting a diagnostic `degenerate_triangles_excluded` warning when stray zero-area faces are skipped). A floating part carrying an extra collinear bridge triangle (e.g., `gap_with_line.obj` at `40 mm`) is now accurately rejected with `mesh_gap_m = 0.04`, `verdict = "FAIL"`, exit code `2`, and zero output writes.
+- **Unrecovered Backup Preservation on Double-Failure Rollback (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `RollbackIncompleteError` carrying `original_error`, `rollback_failures`, and `preserved_backup_dir`.
+  - `commit_staged_outputs()` now tracks only files actually replaced (`replaced_keys`) and newly created (`newly_created`). If restoring a replaced file fails via both `os.replace` and `shutil.copy2`, the unrecovered `.bak` copy is preserved on disk (never deleted by `finally` or `blender_assemble_parts.py` staging cleanup) and `RollbackIncompleteError` surfaces both the original commit failure and the backup path.
+- **Serialized Concurrent Output Publication (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added stdlib-only cross-process + multi-thread `output_commit_lock()` (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX, paired with an in-process per-path thread lock; lock file stored outside destination directories so outputs stay clean) and `OutputCommitLockTimeoutError`.
+  - `commit_staged_outputs()` automatically serializes overlapping writes to the same destination directory so concurrent publishers always leave a complete single version rather than mixed GLB/FBX/PNG files; `blender_assemble_parts.py` holds the destination lock across both 3-file publication and atomic `Preview/assembly_qa_report.json` updates.
+- **Outward-Facing Winding Preservation for Mirrored Imported Meshes (`blender/blender_assemble_parts.py`):**
+  - `import_required_mesh()` now detects negative-determinant world transforms (`world.to_3x3().determinant() < 0.0`, such as `scale: [-1, 1, 1]` on mirrored glTF nodes) and immediately reverses face winding via `bmesh.ops.reverse_faces()` after baking `m.data.transform(world)`. Mirrored parts retain exact dimensions (`110 mm`) and `0` inward-facing triangles across both exported GLB and FBX files.
+
+### Added
+- Added formal regression suite `tests/test_v057_fixes.py` covering zero-area bridge triangle contact filtering (pure-Python + Blender), double-failure rollback backup preservation, synchronized concurrent publication locking & timeout, and mirrored shared-mesh outward-normal preservation in GLB & FBX.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` verification for wheel and sdist installs to assert zero-area triangle filtering and `RollbackIncompleteError` backup preservation.
+
 ## [0.5.6] - 2027-01-01
 
 ### Fixed

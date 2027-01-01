@@ -6,13 +6,22 @@ CLI manifest loaders, CI, and Blender's embedded Python share identical validati
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import math
 import os
 import shutil
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 Vec3 = tuple[float, float, float]
 AABB3 = tuple[Vec3, Vec3]
@@ -21,6 +30,31 @@ Tri3 = tuple[Vec3, Vec3, Vec3]
 
 # Business-level contact gap tolerance for floating-point rounding (meters).
 DEFAULT_GAP_EPS_M: float = 1e-7
+DEFAULT_COMMIT_LOCK_TIMEOUT_SEC: float = 30.0
+
+_COMMIT_THREAD_LOCKS_GUARD = threading.Lock()
+_COMMIT_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+class OutputCommitLockTimeoutError(RuntimeError):
+    """Raised when an exclusive lock for output publication cannot be acquired before timeout."""
+
+
+class RollbackIncompleteError(RuntimeError):
+    """Raised when commit_staged_outputs fails and one or more pre-existing outputs could not be restored."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        original_error: Exception,
+        rollback_failures: list[dict[str, str]],
+        preserved_backup_dir: Path,
+    ) -> None:
+        super().__init__(message)
+        self.original_error = original_error
+        self.rollback_failures = rollback_failures
+        self.preserved_backup_dir = preserved_backup_dir
 
 # Dimensionless relative geometric tolerance (never compared directly to L^2 / L^3 / L^4 quantities).
 _REL_EPS: float = 1e-12
@@ -616,13 +650,61 @@ class MeshBVH:
         return len(self.triangles)
 
 
+def _triangle_has_positive_area(a: Vec3, b: Vec3, c: Vec3) -> bool:
+    """Return True iff triangle (a, b, c) has strictly positive area under a dimensionless scale-invariant check."""
+    u = _sub(b, a)
+    v = _sub(c, a)
+    u2 = _dot(u, u)
+    v2 = _dot(v, v)
+    if u2 <= 0.0 or v2 <= 0.0:
+        return False
+    n = _cross(u, v)
+    return _dot(n, n) > _REL_EPS_SQ * u2 * v2
+
+
+def filter_positive_area_triangles(
+    vertices: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+) -> tuple[list[tuple[int, int, int]], int]:
+    """Filter out zero-area / collinear triangles using the scale-invariant relative area test.
+
+    Returns `(positive_triangles, degenerate_count)`. Validates finiteness of all vertices
+    and bounds of all triangle indices.
+    """
+    verts: list[Vec3] = []
+    for idx, v in enumerate(vertices):
+        vec = _as_vec3(v)
+        if not _is_finite_vec3(vec):
+            raise ValueError(f"Non-finite vertex coordinate at index {idx}: {vec}")
+        verts.append(vec)
+
+    n_verts = len(verts)
+    positive: list[tuple[int, int, int]] = []
+    degenerate_count = 0
+    for t_idx, tri in enumerate(triangles):
+        i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+        if not (0 <= i0 < n_verts and 0 <= i1 < n_verts and 0 <= i2 < n_verts):
+            raise ValueError(f"Triangle {t_idx} index out of range: {(i0, i1, i2)} (n_verts={n_verts})")
+        if _triangle_has_positive_area(verts[i0], verts[i1], verts[i2]):
+            positive.append((i0, i1, i2))
+        else:
+            degenerate_count += 1
+    return positive, degenerate_count
+
+
 def build_mesh_bvh(
     vertices: Sequence[Sequence[float]],
     triangles: Sequence[Sequence[int]],
     *,
     leaf_size: int = 4,
+    ignore_degenerate: bool = False,
 ) -> MeshBVH:
-    """Build a reusable BVH from world-space vertices and triangle index triples."""
+    """Build a reusable BVH from world-space vertices and triangle index triples.
+
+    When `ignore_degenerate=True`, zero-area / collinear triangles are excluded from the BVH
+    so degenerate stray geometry cannot forge false surface contact; raises ValueError if no
+    positive-area triangles remain. Defaults to `False` for generic collinear distance callers.
+    """
     if not vertices or not triangles:
         raise ValueError("Cannot build MeshBVH from an empty mesh (0 vertices or 0 triangles)")
 
@@ -642,6 +724,8 @@ def build_mesh_bvh(
         if not (0 <= i0 < n_verts and 0 <= i1 < n_verts and 0 <= i2 < n_verts):
             raise ValueError(f"Triangle {t_idx} index out of range: {(i0, i1, i2)} (n_verts={n_verts})")
         v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+        if ignore_degenerate and not _triangle_has_positive_area(v0, v1, v2):
+            continue
         tri_list.append((v0, v1, v2))
         tri_boxes.append(
             (
@@ -660,6 +744,9 @@ def build_mesh_bvh(
                 (v0[2] + v1[2] + v2[2]) / 3.0,
             )
         )
+
+    if not tri_list:
+        raise ValueError("Cannot build MeshBVH: mesh has 0 triangles with positive area")
 
     def _union_box(indices: list[int]) -> Box6:
         b0 = tri_boxes[indices[0]]
@@ -974,13 +1061,7 @@ def validate_mesh_has_positive_area(
         i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
         if not (0 <= i0 < n_verts and 0 <= i1 < n_verts and 0 <= i2 < n_verts):
             return False, f"invalid_mesh_indices: part={part_id} triangle #{t_idx} index out of range {(i0, i1, i2)}"
-        a, b, c = verts[i0], verts[i1], verts[i2]
-        u = _sub(b, a)
-        v = _sub(c, a)
-        u2 = _dot(u, u)
-        v2 = _dot(v, v)
-        n = _cross(u, v)
-        if u2 > 0.0 and v2 > 0.0 and _dot(n, n) > _REL_EPS_SQ * u2 * v2:
+        if _triangle_has_positive_area(verts[i0], verts[i1], verts[i2]):
             positive_tris += 1
 
     if positive_tris == 0:
@@ -990,6 +1071,102 @@ def validate_mesh_has_positive_area(
             f"(total_triangles={len(triangles)})",
         )
     return True, None
+
+
+def _get_commit_thread_lock(lock_key: str) -> threading.Lock:
+    with _COMMIT_THREAD_LOCKS_GUARD:
+        lk = _COMMIT_THREAD_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.Lock()
+            _COMMIT_THREAD_LOCKS[lock_key] = lk
+        return lk
+
+
+def _resolve_commit_lock_path(target_dir: Path, lock_path: Path | None = None) -> Path:
+    if lock_path is not None:
+        return Path(lock_path).resolve()
+    canonical = os.path.normcase(str(Path(target_dir).resolve()))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    return Path(tempfile.gettempdir()) / "multiview_qa_publish_locks" / f"{digest}.lock"
+
+
+def _common_destination_dir(staged_to_final: Mapping[str, tuple[Path, Path]]) -> Path:
+    parents = [str(Path(final).resolve().parent) for _staged, final in staged_to_final.values()]
+    if not parents:
+        return Path.cwd().resolve()
+    try:
+        return Path(os.path.commonpath(parents)).resolve()
+    except ValueError:
+        return Path(parents[0]).resolve()
+
+
+@contextmanager
+def output_commit_lock(
+    target_dir: Path,
+    *,
+    timeout: float = DEFAULT_COMMIT_LOCK_TIMEOUT_SEC,
+    lock_path: Path | None = None,
+) -> Iterator[Path]:
+    """Cross-process + multi-thread exclusive lock serializing output publication to `target_dir`.
+
+    Stores the lock file outside `target_dir` (keyed by canonical destination path) so it never
+    pollutes output directories and never blocks `os.replace()` on Windows or POSIX.
+    """
+    lpath = _resolve_commit_lock_path(target_dir, lock_path=lock_path)
+    lpath.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = os.path.normcase(str(lpath))
+    tlock = _get_commit_thread_lock(lock_key)
+
+    wait_sec = max(0.0, float(timeout))
+    deadline = time.monotonic() + wait_sec
+    if not tlock.acquire(timeout=wait_sec):
+        raise OutputCommitLockTimeoutError(
+            f"Timed out after {wait_sec:.2f}s waiting for in-process publish lock for '{target_dir}'"
+        )
+
+    fd: int | None = None
+    os_locked = False
+    try:
+        fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "nt":
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\x00")
+        sleep_s = 0.005
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os_locked = True
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OutputCommitLockTimeoutError(
+                        f"Timed out after {wait_sec:.2f}s acquiring OS publish lock for '{target_dir}': {exc}"
+                    ) from exc
+                time.sleep(min(sleep_s, remaining))
+                sleep_s = min(0.05, sleep_s * 1.5)
+        yield lpath
+    finally:
+        if os_locked and fd is not None:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tlock.release()
 
 
 def _replace_with_retry(src: Path, dst: Path) -> None:
@@ -1007,14 +1184,25 @@ def _replace_with_retry(src: Path, dst: Path) -> None:
 def commit_staged_outputs(
     staged_to_final: Mapping[str, tuple[Path, Path]],
     backup_dir: Path,
+    *,
+    lock_timeout: float = DEFAULT_COMMIT_LOCK_TIMEOUT_SEC,
+    acquire_lock: bool = True,
+    lock_path: Path | None = None,
 ) -> dict[str, str]:
     """Atomically move validated staged output files into their final destinations with rollback.
 
-    Verifies every staged file exists and is non-empty before modifying any final target.
-    If any `os.replace()` fails mid-commit, restores all pre-existing final files from
-    `backup_dir` and removes any newly created final files that did not exist before.
+    Acquires an exclusive per-destination lock (unless `acquire_lock=False` when the caller
+    already holds `output_commit_lock`), verifies every staged file exists and is non-empty
+    before modifying any final target, backs up existing final files, and replaces them cleanly.
+
+    If a replacement fails mid-commit:
+    - Removes only newly created final files that did not exist before.
+    - Restores only pre-existing final files that were actually replaced.
+    - If rollback succeeds completely, cleans up `backup_dir` and re-raises the original error.
+    - If any backup fails to restore, preserves the unrecovered `.bak` file(s) inside `backup_dir`
+      and raises `RollbackIncompleteError` naming both the original failure and the backup location.
     """
-    # 1. Pre-validate all staged files before touching any final output
+    # 1. Pre-validate all staged files before acquiring lock or touching any final output
     for key, (staged, _final) in staged_to_final.items():
         sp = Path(staged)
         if not sp.is_file():
@@ -1022,52 +1210,108 @@ def commit_staged_outputs(
         if sp.stat().st_size <= 0:
             raise RuntimeError(f"Staged output '{key}' is empty (0 bytes): {sp}")
 
-    bdir = Path(backup_dir)
-    bdir.mkdir(parents=True, exist_ok=True)
+    def _run_commit() -> dict[str, str]:
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
 
-    backups: dict[str, tuple[Path, Path]] = {}
-    newly_created: list[Path] = []
-    committed: dict[str, str] = {}
+        backups: dict[str, tuple[Path, Path]] = {}
+        replaced_keys: list[str] = []
+        newly_created: list[Path] = []
+        committed: dict[str, str] = {}
+        preserve_backup_dir = False
 
-    try:
-        # 2. Back up any pre-existing final files on the same filesystem
-        for key, (_staged, final) in staged_to_final.items():
-            fp = Path(final)
-            if fp.is_file():
-                bkp = bdir / f"{key}.bak"
-                shutil.copy2(fp, bkp)
-                backups[key] = (bkp, fp)
+        try:
+            # 2. Back up any pre-existing final files on the same filesystem
+            for key, (_staged, final) in staged_to_final.items():
+                fp = Path(final)
+                if fp.is_file():
+                    bkp = bdir / f"{key}.bak"
+                    shutil.copy2(fp, bkp)
+                    backups[key] = (bkp, fp)
 
-        # 3. Replace final files one by one
-        for key, (staged, final) in staged_to_final.items():
-            sp = Path(staged)
-            fp = Path(final)
-            existed_before = key in backups
-            _replace_with_retry(sp, fp)
-            if not existed_before:
-                newly_created.append(fp)
-            committed[key] = str(fp)
-    except Exception:
-        # Roll back: remove newly created files and restore pre-existing backups
-        for created_p in reversed(newly_created):
-            try:
-                created_p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        for bkp, orig in backups.values():
-            if bkp.is_file():
+            # 3. Replace final files one by one
+            for key, (staged, final) in staged_to_final.items():
+                sp = Path(staged)
+                fp = Path(final)
+                existed_before = key in backups
+                _replace_with_retry(sp, fp)
+                if existed_before:
+                    replaced_keys.append(key)
+                else:
+                    newly_created.append(fp)
+                committed[key] = str(fp)
+        except Exception as commit_exc:
+            rollback_failures: list[dict[str, str]] = []
+            # Remove only files newly created during this aborted commit
+            for created_p in reversed(newly_created):
+                try:
+                    created_p.unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    rollback_failures.append(
+                        {"key": created_p.name, "backup": "", "target": str(created_p), "error": str(unlink_exc)}
+                    )
+
+            # Restore ONLY pre-existing files that were actually replaced before the error
+            unrecovered_keys: set[str] = set()
+            for key in reversed(replaced_keys):
+                bkp, orig = backups[key]
+                if not bkp.is_file():
+                    unrecovered_keys.add(key)
+                    rollback_failures.append(
+                        {"key": key, "backup": str(bkp), "target": str(orig), "error": "backup file missing"}
+                    )
+                    continue
                 try:
                     _replace_with_retry(bkp, orig)
-                except OSError:
+                except OSError as rep_exc:
                     try:
                         shutil.copy2(bkp, orig)
-                    except OSError:
-                        pass
-        raise
-    finally:
-        shutil.rmtree(bdir, ignore_errors=True)
+                        try:
+                            bkp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    except OSError as copy_exc:
+                        unrecovered_keys.add(key)
+                        rollback_failures.append(
+                            {
+                                "key": key,
+                                "backup": str(bkp),
+                                "target": str(orig),
+                                "error": f"replace failed ({rep_exc}); copy failed ({copy_exc})",
+                            }
+                        )
 
-    return committed
+            if rollback_failures:
+                preserve_backup_dir = True
+                # Clean up unnecessary backups for keys that were never modified or already restored,
+                # keeping unrecovered backup files intact on disk for manual recovery.
+                for key, (bkp, _orig) in backups.items():
+                    if key not in unrecovered_keys:
+                        try:
+                            bkp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                failed_keys = [rf["key"] for rf in rollback_failures]
+                raise RollbackIncompleteError(
+                    f"Output commit failed ({commit_exc}) and rollback could not restore {failed_keys}; "
+                    f"preserved unrecovered backup(s) in '{bdir}'",
+                    original_error=commit_exc,
+                    rollback_failures=rollback_failures,
+                    preserved_backup_dir=bdir,
+                ) from commit_exc
+            raise
+        finally:
+            if not preserve_backup_dir:
+                shutil.rmtree(bdir, ignore_errors=True)
+
+        return committed
+
+    if not acquire_lock:
+        return _run_commit()
+
+    dest_dir = _common_destination_dir(staged_to_final)
+    with output_commit_lock(dest_dir, timeout=lock_timeout, lock_path=lock_path):
+        return _run_commit()
 
 
 def evaluate_assembly_geometry(

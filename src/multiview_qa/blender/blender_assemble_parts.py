@@ -53,8 +53,11 @@ validate_manifest_parts = _asm_qa.validate_manifest_parts
 validate_manifest_numeric_fields = _asm_qa.validate_manifest_numeric_fields
 validate_manifest_meshes = _asm_qa.validate_manifest_meshes
 validate_mesh_has_positive_area = _asm_qa.validate_mesh_has_positive_area
+filter_positive_area_triangles = _asm_qa.filter_positive_area_triangles
 resolve_part_generator = _asm_qa.resolve_part_generator
 commit_staged_outputs = _asm_qa.commit_staged_outputs
+output_commit_lock = _asm_qa.output_commit_lock
+RollbackIncompleteError = _asm_qa.RollbackIncompleteError
 build_mesh_bvh = _asm_qa.build_mesh_bvh
 evaluate_part_contact = _asm_qa.evaluate_part_contact
 
@@ -268,6 +271,15 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
             m.data = m.data.copy()
         m.parent = None
         m.data.transform(world)
+        # Negative-determinant transforms (e.g. mirrored scale [-1, 1, 1]) invert triangle winding.
+        # Flip polygon loop order immediately so outward-facing meshes stay outward-facing.
+        if world.to_3x3().determinant() < 0.0:
+            bm = bmesh.new()
+            bm.from_mesh(m.data)
+            bmesh.ops.reverse_faces(bm, faces=bm.faces)
+            bm.to_mesh(m.data)
+            bm.free()
+            m.data.update()
         m.matrix_world = Matrix.Identity(4)
         m.select_set(True)
     bpy.context.view_layer.update()
@@ -347,10 +359,24 @@ def create_part_object(part: dict[str, Any], resolved_meshes: dict[str, Path]) -
 
 
 def world_aabb(ob: bpy.types.Object) -> tuple[Vector, Vector]:
-    pts = [ob.matrix_world @ v.co for v in ob.data.vertices]
+    """Compute world-space AABB over vertices belonging to positive-area triangles (fallback: all vertices)."""
+    verts, tris = extract_world_mesh(ob)
+    if verts and tris:
+        try:
+            pos_tris, _ = filter_positive_area_triangles(verts, tris)
+        except Exception:
+            pos_tris = []
+        if pos_tris:
+            used_idx = {i for t in pos_tris for i in t}
+            pts = [verts[i] for i in used_idx]
+            return (
+                Vector((min(p[0] for p in pts), min(p[1] for p in pts), min(p[2] for p in pts))),
+                Vector((max(p[0] for p in pts), max(p[1] for p in pts), max(p[2] for p in pts))),
+            )
+    pts_v = [ob.matrix_world @ v.co for v in ob.data.vertices]
     return (
-        Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts))),
-        Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts))),
+        Vector((min(p.x for p in pts_v), min(p.y for p in pts_v), min(p.z for p in pts_v))),
+        Vector((max(p.x for p in pts_v), max(p.y for p in pts_v), max(p.z for p in pts_v))),
     )
 
 
@@ -422,7 +448,27 @@ def _write_strict_report(preview_dir: Path, report: dict[str, Any]) -> int:
             "warnings": [],
         }
         serialized = json.dumps(fallback, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    rep_path.write_text(serialized, encoding="utf-8")
+    tmp_rep: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=preview_dir,
+            prefix=".assembly_qa_report.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_rep = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+        _asm_qa._replace_with_retry(tmp_rep, rep_path)
+        tmp_rep = None
+    finally:
+        if tmp_rep is not None:
+            try:
+                tmp_rep.unlink(missing_ok=True)
+            except OSError:
+                pass
     print("@@ASSEMBLY@@" + json.dumps({"verdict": verdict, "report": str(rep_path)}, ensure_ascii=False, allow_nan=False))
     return 2 if verdict == "FAIL" else 0
 
@@ -522,7 +568,8 @@ def main() -> int:
     contacts: list[dict[str, Any]] = []
     total_tris = 0
 
-    # Extract final world-space triangles, verify positive area, and build reusable per-part BVH once
+    # Extract final world-space triangles, verify positive area, and build reusable per-part BVH
+    # strictly from positive-area triangles so zero-area stray triangles cannot forge false contact.
     bvh_errors: dict[str, str] = {}
     for pid, ob in parts_by_id.items():
         try:
@@ -531,7 +578,14 @@ def main() -> int:
             area_ok, area_err = validate_mesh_has_positive_area(verts, tris, pid)
             if not area_ok and area_err is not None:
                 failures.append(area_err)
-            part_bvhs[pid] = build_mesh_bvh(verts, tris)
+                bvh_errors[pid] = area_err
+                continue
+            pos_tris, deg_count = filter_positive_area_triangles(verts, tris)
+            if deg_count > 0:
+                warnings.append(
+                    f"degenerate_triangles_excluded: part={pid} excluded={deg_count} positive={len(pos_tris)}"
+                )
+            part_bvhs[pid] = build_mesh_bvh(verts, pos_tris)
         except Exception as exc:
             bvh_errors[pid] = str(exc)
             failures.append(f"unmeasurable_mesh: part={pid} reason={exc}")
@@ -623,6 +677,7 @@ def main() -> int:
     stage_fbx = stage_models / f"{asset_name}_Assembled.fbx"
     stage_sheet = stage_preview / "assembly_4view.png"
 
+    preserved_backup_dir: Path | None = None
     try:
         bpy.ops.object.select_all(action="DESELECT")
         for ob in parts_by_id.values():
@@ -696,24 +751,35 @@ def main() -> int:
             tiles.append(out_p)
         save_grid(tiles, stage_sheet, cols=2, rows=2)
 
-        committed = commit_staged_outputs(
-            {
-                "glb": (stage_glb, glb_out),
-                "fbx": (stage_fbx, fbx_out),
-                "preview_sheet": (stage_sheet, preview_sheet),
-            },
-            backup_dir=stage_backup,
-        )
-        report["outputs"] = committed
+        with output_commit_lock(out_dir):
+            committed = commit_staged_outputs(
+                {
+                    "glb": (stage_glb, glb_out),
+                    "fbx": (stage_fbx, fbx_out),
+                    "preview_sheet": (stage_sheet, preview_sheet),
+                },
+                backup_dir=stage_backup,
+                acquire_lock=False,
+            )
+            report["outputs"] = committed
+            return _write_strict_report(preview_dir, report)
+    except RollbackIncompleteError as exc:
+        preserved_backup_dir = exc.preserved_backup_dir
+        report["verdict"] = "FAIL"
+        report["failures"].append(f"export_rollback_incomplete: {exc}")
+        report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
+        return _write_strict_report(preview_dir, report)
     except Exception as exc:
         report["verdict"] = "FAIL"
         report["failures"].append(f"export_commit_failed: {exc}")
         report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
         return _write_strict_report(preview_dir, report)
     finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
-
-    return _write_strict_report(preview_dir, report)
+        if preserved_backup_dir is None:
+            shutil.rmtree(stage_root, ignore_errors=True)
+        else:
+            for d in (stage_models, stage_preview, stage_tmp):
+                shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

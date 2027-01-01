@@ -87,10 +87,12 @@ jobs:
           from multiview_qa.part_split import load_part_split_manifest
           from multiview_qa.providers import get_provider
           from multiview_qa.qa.assembly import (
+            RollbackIncompleteError,
             build_mesh_bvh,
             commit_staged_outputs,
             evaluate_assembly_geometry,
             evaluate_part_contact,
+            filter_positive_area_triangles,
             mesh_surface_distance,
             resolve_part_generator,
             validate_manifest_meshes,
@@ -147,6 +149,38 @@ jobs:
           assert (not ok_deg) and "linepart" in (err_deg or ""), (ok_deg, err_deg)
           ok_pln, _ = validate_mesh_has_positive_area([(0,0,0),(0.02,0,0),(0,0.03,0)], [(0,1,2)], "panel")
           assert ok_pln
+
+          # Verify v0.5.7 zero-area contact filtering & rollback-incomplete backup preservation
+          p_verts = [(0.045,-0.005,0),(0.045,0.005,0),(0.045,0,0.01),(0.005,0,0.005),(0.006,0,0.005),(0.007,0,0.005)]
+          p_tris, p_deg = filter_positive_area_triangles(p_verts, [(0,1,2),(3,4,5)])
+          assert p_tris == [(0,1,2)] and p_deg == 1, (p_tris, p_deg)
+          b_bvh = build_mesh_bvh([(0.005,-0.005,0),(0.005,0.005,0),(0.005,0.005,0.01)], [(0,1,2)], ignore_degenerate=True)
+          p_bvh = build_mesh_bvh(p_verts, [(0,1,2),(3,4,5)], ignore_degenerate=True)
+          assert abs(mesh_surface_distance(p_bvh, b_bvh) - 0.040) <= 1e-6
+          with tempfile.TemporaryDirectory() as td_pub:
+            import os, shutil
+            from unittest.mock import patch
+            rp = Path(td_pub)
+            (rp / "A.glb").write_bytes(b"OLD_A")
+            (rp / "A.fbx").write_bytes(b"OLD_A")
+            sd = rp / "st"; sd.mkdir()
+            bk = rp / "bk"
+            (sd / "A.glb").write_bytes(b"NEW_B")
+            (sd / "A.fbx").write_bytes(b"NEW_B")
+            rr, rc = os.replace, shutil.copy2
+            def _ir(s, d):
+              if Path(s) == sd / "A.fbx": raise OSError("fbx fail")
+              if Path(s).parent == bk and Path(d) == rp / "A.glb": raise OSError("restore replace fail")
+              return rr(s, d)
+            def _ic(s, d, *a, **kw):
+              if Path(s).parent == bk and Path(d) == rp / "A.glb": raise OSError("restore copy fail")
+              return rc(s, d, *a, **kw)
+            with patch("os.replace", side_effect=_ir), patch("shutil.copy2", side_effect=_ic):
+              try:
+                commit_staged_outputs({"glb": (sd/"A.glb", rp/"A.glb"), "fbx": (sd/"A.fbx", rp/"A.fbx")}, bk)
+                raise AssertionError("Expected RollbackIncompleteError")
+              except RollbackIncompleteError:
+                assert (bk / "glb.bak").is_file() and (bk / "glb.bak").read_bytes() == b"OLD_A"
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"

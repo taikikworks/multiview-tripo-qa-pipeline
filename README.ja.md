@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.6"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.7"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -93,14 +93,14 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **状態ファイル共有・対応生成名・寸法条件・不合格時の成果物保護 (`v0.5.6`):**
+> **状態ファイル共有・面積 0 三角形除外・反転面補正・安全な排他保存 (`v0.5.7`):**
 > - **状態ファイル共有条件（`GateSession`）:** 同一ローカルファイルシステム上で複数スレッドや別プロセスが同じ `--state-json` を共有する場合、固定の別ファイル `<state>.lock`（Windows: `msvcrt.locking` / POSIX: `fcntl.flock`＋プロセス内スレッドロック）と一意な一時ファイル経由の `os.replace()` で「最新読込 → 検証 → 判定 → 保存」を直列化します（古いスナップショットの直接 `save()` は `ConcurrentStateModificationError` で拒否）。
 > - **予算入力検証と「見積省略／明示 `0`」:** Gate・Runner・`TripoProvider` は負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否し、破損 state は `CORRUPTED_STATE`（終了コード `2`）で原本を保護します。有効上限（`0` を含む）の下で `next_attempt_estimated_credits` の省略・`null` は費用不明として停止し、明示的な `0` のみ 0 クレジット見積として扱います。
-> - **対応生成名・寸法条件・外部メッシュ・不合格時の保存先とレポート仕様（`qa/assembly.py` + `blender_assemble_parts.py`）:**
+> - **対応生成名・寸法/面積条件・外部メッシュ・排他＆復元保証保存（`qa/assembly.py` + `blender_assemble_parts.py`）:**
 >   - **対応する `generator`:** `mesh` 未指定の部品は `procedural_box`（`generator` 省略時の既定）と `procedural_cylinder` のみ対応します。未知文字列・空文字・空白のみ・`null`・真偽値・数値・配列・オブジェクトは事前検査で部品 ID・項目名・入力値付きエラー（終了コード `2`）として拒否します。
->   - **寸法と面積の条件:** 手続き立体部品の `size_m` は 3 成分すべて有限かつ **0 より大きい値（`> 0`）** が必須です（`bevel_m`・各 QA 許容値は有限 `>= 0`、`max_part_overlap_ratio` は `[0, 1]`、`location_m`・`rotation_deg` は負値を含む有限値）。外部メッシュを含む全部品で面積を持つ三角形が 1 枚以上あることを相対判定で確認し、全頂点が共線等の面積 0 部品は `degenerate_mesh` で `FAIL`（厚さ 0 でも面積がある平面は `PASS`）。
->   - **親参照と外部メッシュ:** 親なしルート・複数ルート・共通親の兄弟・子先出し記述は許可し、未定義親・重複 ID・自己参照・循環は事前拒否。明示した `mesh`（`.glb/.gltf/.fbx/.obj`）は実ロード元マニフェストの親ディレクトリ基準で解決し、共有メッシュデータブロックの独立複製と親階層変換の 1 回適用を行ったうえで結合します（欠損・破損時に代替形状は生成しません）。
->   - **不合格時の保存先とレポート仕様:** 合否判定（`PASS` / `WARN` / `FAIL`）は書き出し前に確定します。`FAIL` 時（事前検査・退化メッシュ・形状 QA 不合格のいずれも）は `Preview/assembly_qa_report.json` のみを標準 JSON（`allow_nan=False`）で更新し、`outputs` の 3 キー（`glb` / `fbx` / `preview_sheet`）を `null`・終了コード `2` として前回の合格品（`Models/` および `Preview/assembly_4view.png`）を保護します。`PASS` / `WARN` 時のみ同一ファイルシステムの一時領域へ 3 ファイルを書き出して検証後に置換し、途中失敗時は旧版へ復元します。
+>   - **寸法条件と面積 0 三角形の除外:** 手続き立体部品の `size_m` は 3 成分すべて有限かつ **0 より大きい値（`> 0`）** が必須です（`bevel_m`・各 QA 許容値は有限 `>= 0`、`max_part_overlap_ratio` は `[0, 1]`、`location_m`・`rotation_deg` は負値を含む有限値）。全部品で正面積三角形を 1 枚以上必須とし（面積 0 メッシュは `degenerate_mesh` で `FAIL`）、さらに接触距離 BVH・AABB 構築時に面積 0 三角形を除外（`filter_positive_area_triangles`）して共線三角形による見かけ接触（浮き部品の誤合格）を防止します。
+>   - **親参照・外部メッシュ・負スケール反転面補正:** 親なしルート・複数ルート・共通親の兄弟・子先出し記述は許可し、未定義親・重複 ID・自己参照・循環は事前拒否。明示した `mesh`（`.glb/.gltf/.fbx/.obj`）は実ロード元マニフェストの親ディレクトリ基準で解決し、共有メッシュデータブロックの独立複製・親階層変換の 1 回適用に加え、負の行列式を持つ変換（`scale: [-1, 1, 1]` 等）では面ループの向きを自動反転（`bmesh.ops.reverse_faces`）して表向き法線を維持します（欠損・破損時に代替形状は生成しません）。
+>   - **不合格時の保護・排他ロック・復元失敗時バックアップ保全:** 合否判定（`PASS` / `WARN` / `FAIL`）は書き出し前に確定します。`FAIL` 時は `Preview/assembly_qa_report.json` のみを標準 JSON（`allow_nan=False`）で原子更新し、`outputs` の 3 キーを `null`・終了コード `2` として前回の合格品を保護します。`PASS` / `WARN` 時は出力先単位の排他ロック（`output_commit_lock`）下で 3 ファイル置換とレポート更新を直列化して版混在を防止し、復元処理まで二重に失敗した場合は未復旧の `.bak` を削除せず保全して `RollbackIncompleteError` を返します。
 > - **ブラインド作業フォルダ保護:** `stage_blind_images()` は実行ごとの専用 `blind_<unique>` サブディレクトリを使用し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影
