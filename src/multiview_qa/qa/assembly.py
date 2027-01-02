@@ -37,7 +37,15 @@ _COMMIT_THREAD_LOCKS_GUARD = threading.Lock()
 _COMMIT_THREAD_LOCKS: dict[str, threading.Lock] = {}
 
 
-class OutputCommitLockTimeoutError(RuntimeError):
+class OutputCommitLockError(RuntimeError):
+    """Raised when an exclusive lock for output publication cannot be opened or acquired."""
+
+
+class OutputCommitLockDeniedError(OutputCommitLockError, PermissionError):
+    """Raised when the exclusive output publication lock file cannot be opened due to permissions."""
+
+
+class OutputCommitLockTimeoutError(OutputCommitLockError):
     """Raised when an exclusive lock for output publication cannot be acquired before timeout."""
 
 
@@ -677,6 +685,78 @@ def _triangle_has_positive_area(a: Vec3, b: Vec3, c: Vec3) -> bool:
     return n2 > tol_sq
 
 
+def _float32_half_ulp(x: float) -> float:
+    """Return half the IEEE-754 float32 ULP at scalar coordinate `x` (subnormal-safe)."""
+    ax = abs(x)
+    if ax == 0.0:
+        return 2.0 ** -150
+    return 2.0 ** (max(math.frexp(ax)[1] - 24, -149) - 1)
+
+
+def imported_triangle_has_area(a: Sequence[float], b: Sequence[float], c: Sequence[float]) -> bool:
+    """Return True iff an imported float32-rounded triangle `(a, b, c)` has area exceeding float32 ULP noise.
+
+    Designed for meshes imported through 32-bit float pipelines (e.g., Blender `MeshVertex.co`)
+    where mathematically collinear diagonal vertices acquire tiny nonzero cross-products upon
+    float32 storage. Requires passing the generic float64 `_triangle_has_positive_area()` test
+    AND having at least one cross-product component strictly exceed propagated half-ULP bounds.
+    """
+    va = _as_vec3(a)
+    vb = _as_vec3(b)
+    vc = _as_vec3(c)
+    if not (_is_finite_vec3(va) and _is_finite_vec3(vb) and _is_finite_vec3(vc)):
+        return False
+    if not _triangle_has_positive_area(va, vb, vc):
+        return False
+
+    u = (vb[0] - va[0], vb[1] - va[1], vb[2] - va[2])
+    v = (vc[0] - va[0], vc[1] - va[1], vc[2] - va[2])
+    du = (
+        _float32_half_ulp(vb[0]) + _float32_half_ulp(va[0]),
+        _float32_half_ulp(vb[1]) + _float32_half_ulp(va[1]),
+        _float32_half_ulp(vb[2]) + _float32_half_ulp(va[2]),
+    )
+    dv = (
+        _float32_half_ulp(vc[0]) + _float32_half_ulp(va[0]),
+        _float32_half_ulp(vc[1]) + _float32_half_ulp(va[1]),
+        _float32_half_ulp(vc[2]) + _float32_half_ulp(va[2]),
+    )
+
+    def _prod_err(i: int, j: int) -> float:
+        return abs(u[i]) * dv[j] + abs(v[j]) * du[i] + du[i] * dv[j]
+
+    return any(
+        abs(u[i] * v[j] - u[j] * v[i]) > _prod_err(i, j) + _prod_err(j, i)
+        for i, j in ((1, 2), (2, 0), (0, 1))
+    )
+
+
+def compute_local_assembly_frame(
+    parts: Sequence[Mapping[str, Any]],
+) -> tuple[Vec3, list[dict[str, Any]]]:
+    """Shift all part `location_m` coordinates by a common float64 anchor without mutating inputs.
+
+    Uses the first part's `location_m` (default `(0.0, 0.0, 0.0)`) as anchor so relative part
+    positions stay near the origin when converted into Blender float32 vertices.
+    """
+    if not parts:
+        return (0.0, 0.0, 0.0), []
+    raw_anchor = parts[0].get("location_m", (0.0, 0.0, 0.0))
+    anchor: Vec3 = (float(raw_anchor[0]), float(raw_anchor[1]), float(raw_anchor[2]))
+    shifted: list[dict[str, Any]] = []
+    for part in parts:
+        raw_loc = part.get("location_m", (0.0, 0.0, 0.0))
+        local_loc = [
+            float(raw_loc[0]) - anchor[0],
+            float(raw_loc[1]) - anchor[1],
+            float(raw_loc[2]) - anchor[2],
+        ]
+        cloned = dict(part)
+        cloned["location_m"] = local_loc
+        shifted.append(cloned)
+    return anchor, shifted
+
+
 def filter_positive_area_triangles(
     vertices: Sequence[Sequence[float]],
     triangles: Sequence[Sequence[int]],
@@ -1128,26 +1208,15 @@ def output_commit_lock(
 ) -> Iterator[Path]:
     """Cross-process + multi-thread exclusive lock serializing output publication to `target_dir`.
 
-    Anchors the lock file to `target_dir` (sibling file in `target_dir.parent`, falling back to
-    `target_dir/.multiview_qa_publish.lock` only if `target_dir.parent` is not writable) so
-    processes with different TEMP/TMP/TMPDIR directories serialize reliably on the exact same lock.
+    Always uses the single canonical lock path returned by `_resolve_commit_lock_path()` (default
+    `<target_dir.parent>/.<target_dir.name>.multiview_qa_publish.lock`, or an explicit shared
+    `lock_path` agreed on by all participating processes). Never switches to a fallback path or
+    TEMP on `PermissionError`: if the lock cannot be opened or acquired, raises
+    `OutputCommitLockDeniedError` / `OutputCommitLockError` / `OutputCommitLockTimeoutError`
+    before any backup or final-file modification occurs.
     """
     resolved_target = Path(target_dir).resolve()
     lpath = _resolve_commit_lock_path(resolved_target, lock_path=lock_path)
-
-    def _open_lock_fd(path: Path) -> tuple[Path, int]:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path, os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-
-    # Probe openability first when parent may be read-only (falls back inside target_dir, never TEMP)
-    if lock_path is None and lpath.parent != resolved_target:
-        try:
-            lpath.parent.mkdir(parents=True, exist_ok=True)
-            probe_fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
-            os.close(probe_fd)
-        except PermissionError:
-            lpath = resolved_target / ".multiview_qa_publish.lock"
-
     lock_key = os.path.normcase(str(lpath))
     tlock = _get_commit_thread_lock(lock_key)
 
@@ -1155,13 +1224,24 @@ def output_commit_lock(
     deadline = time.monotonic() + wait_sec
     if not tlock.acquire(timeout=wait_sec):
         raise OutputCommitLockTimeoutError(
-            f"Timed out after {wait_sec:.2f}s waiting for in-process publish lock for '{target_dir}'"
+            f"Timed out after {wait_sec:.2f}s waiting for in-process publish lock '{lpath}' for '{target_dir}'"
         )
 
     fd: int | None = None
     os_locked = False
     try:
-        lpath, fd = _open_lock_fd(lpath)
+        try:
+            lpath.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+        except PermissionError as exc:
+            raise OutputCommitLockDeniedError(
+                f"Permission denied opening publish lock '{lpath}' for '{target_dir}': {exc}"
+            ) from exc
+        except OSError as exc:
+            raise OutputCommitLockError(
+                f"Failed to open publish lock '{lpath}' for '{target_dir}': {exc}"
+            ) from exc
+
         if os.name == "nt":
             if os.fstat(fd).st_size == 0:
                 os.lseek(fd, 0, os.SEEK_SET)
@@ -1180,7 +1260,7 @@ def output_commit_lock(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise OutputCommitLockTimeoutError(
-                        f"Timed out after {wait_sec:.2f}s acquiring OS publish lock for '{target_dir}': {exc}"
+                        f"Timed out after {wait_sec:.2f}s acquiring OS publish lock '{lpath}' for '{target_dir}': {exc}"
                     ) from exc
                 time.sleep(min(sleep_s, remaining))
                 sleep_s = min(0.05, sleep_s * 1.5)

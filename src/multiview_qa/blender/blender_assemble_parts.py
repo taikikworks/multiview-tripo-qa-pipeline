@@ -54,10 +54,12 @@ validate_manifest_numeric_fields = _asm_qa.validate_manifest_numeric_fields
 validate_manifest_meshes = _asm_qa.validate_manifest_meshes
 validate_mesh_has_positive_area = _asm_qa.validate_mesh_has_positive_area
 filter_positive_area_triangles = _asm_qa.filter_positive_area_triangles
-_triangle_has_positive_area = _asm_qa._triangle_has_positive_area
+imported_triangle_has_area = _asm_qa.imported_triangle_has_area
+compute_local_assembly_frame = _asm_qa.compute_local_assembly_frame
 resolve_part_generator = _asm_qa.resolve_part_generator
 commit_staged_outputs = _asm_qa.commit_staged_outputs
 output_commit_lock = _asm_qa.output_commit_lock
+OutputCommitLockError = _asm_qa.OutputCommitLockError
 RollbackIncompleteError = _asm_qa.RollbackIncompleteError
 build_mesh_bvh = _asm_qa.build_mesh_bvh
 evaluate_part_contact = _asm_qa.evaluate_part_contact
@@ -238,21 +240,41 @@ def make_material(name: str, spec: dict[str, Any]) -> bpy.types.Material:
 
 
 def _bmesh_face_has_positive_area(face: bmesh.types.BMFace) -> bool:
-    """Return True iff a bmesh polygon has strictly positive area (dimensionless scale-invariant test)."""
+    """Return True iff a bmesh polygon has area strictly above float32 coordinate ULP error."""
     pts = [(v.co.x, v.co.y, v.co.z) for v in face.verts]
     n = len(pts)
     if n < 3:
         return False
     if n == 3:
-        return _triangle_has_positive_area(pts[0], pts[1], pts[2])
+        return imported_triangle_has_area(pts[0], pts[1], pts[2])
     p0 = pts[0]
     for i in range(1, n - 1):
-        if _triangle_has_positive_area(p0, pts[i], pts[i + 1]):
+        if imported_triangle_has_area(p0, pts[i], pts[i + 1]):
             return True
     for i in range(n):
-        if _triangle_has_positive_area(pts[i], pts[(i + 1) % n], pts[(i + 2) % n]):
+        if imported_triangle_has_area(pts[i], pts[(i + 1) % n], pts[(i + 2) % n]):
             return True
     return False
+
+
+def _smart_project_uvs(ob: bpy.types.Object, *, uv_layer_name: str = "UVMap") -> None:
+    """Generate Smart UV projection on `ob`, always restoring OBJECT mode even on error."""
+    if len(ob.data.polygons) == 0:
+        return
+    if len(ob.data.uv_layers) == 0:
+        ob.data.uv_layers.new(name=uv_layer_name)
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    entered_edit = False
+    try:
+        bpy.ops.object.mode_set(mode="EDIT")
+        entered_edit = True
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.01)
+    finally:
+        if entered_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
 
 
 def prune_degenerate_mesh_geometry(mesh_data: bpy.types.Mesh) -> tuple[int, int]:
@@ -345,7 +367,26 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
         if extra.type != "MESH":
             bpy.data.objects.remove(extra, do_unlink=True)
 
-    bpy.context.view_layer.objects.active = new_meshes[0]
+    # Preserve existing UV layers on every imported mesh object; generate Smart UVs ONLY for
+    # objects that have 0 UV layers BEFORE joining so mixed-UV imports never overwrite valid UVs.
+    preferred_uv_name = "UVMap"
+    first_with_uv: bpy.types.Object | None = None
+    for m in new_meshes:
+        if len(m.data.uv_layers) > 0:
+            if first_with_uv is None:
+                first_with_uv = m
+                if m.data.uv_layers.active is not None:
+                    preferred_uv_name = m.data.uv_layers.active.name
+                else:
+                    preferred_uv_name = m.data.uv_layers[0].name
+    for m in new_meshes:
+        if len(m.data.polygons) > 0 and len(m.data.uv_layers) == 0:
+            _smart_project_uvs(m, uv_layer_name=preferred_uv_name)
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for m in new_meshes:
+        m.select_set(True)
+    bpy.context.view_layer.objects.active = first_with_uv if first_with_uv is not None else new_meshes[0]
     if len(new_meshes) > 1:
         bpy.ops.object.join()
     ob = bpy.context.view_layer.objects.active
@@ -388,9 +429,15 @@ def generate_procedural_part(part: dict[str, Any]) -> bpy.types.Object:
     return ob
 
 
-def create_part_object(part: dict[str, Any], resolved_meshes: dict[str, Path]) -> bpy.types.Object:
+def create_part_object(
+    part: dict[str, Any],
+    resolved_meshes: dict[str, Path],
+    *,
+    force_reproject_uv: bool = False,
+) -> bpy.types.Object:
     pid = str(part["id"]).strip()
-    if "mesh" in part:
+    is_external = "mesh" in part
+    if is_external:
         resolved_path = resolved_meshes.get(pid)
         if resolved_path is None:
             raise MeshImportError(f"mesh_import_failed: part={pid} mesh={part.get('mesh')!r} reason=unresolved_mesh")
@@ -405,18 +452,16 @@ def create_part_object(part: dict[str, Any], resolved_meshes: dict[str, Path]) -
     ob.data.transform(xform)
     ob.matrix_world = Matrix.Identity(4)
 
-    # Ensure clean UVs
-    bpy.ops.object.select_all(action="DESELECT")
-    ob.select_set(True)
-    bpy.context.view_layer.objects.active = ob
-    if len(ob.data.uv_layers) == 0:
-        ob.data.uv_layers.new(name="UVMap")
-    bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_all(action="SELECT")
-    bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.01)
-    bpy.ops.object.mode_set(mode="OBJECT")
-    for p in ob.data.polygons:
-        p.use_smooth = True
+    # Procedural parts always receive Smart UVs & smooth shading.
+    # External meshes keep their imported UVs, seams, materials, and shading by default
+    # (UV-less imported meshes already received UVs per-object in import_required_mesh);
+    # re-projection runs only when explicitly opted in via `reproject_uv: true` / `force_reproject_uv`.
+    if not is_external:
+        _smart_project_uvs(ob)
+        for p in ob.data.polygons:
+            p.use_smooth = True
+    elif force_reproject_uv or bool(part.get("reproject_uv", False)):
+        _smart_project_uvs(ob)
     return ob
 
 
@@ -535,8 +580,24 @@ def _write_strict_report(preview_dir: Path, report: dict[str, Any]) -> int:
     return 2 if verdict == "FAIL" else 0
 
 
+def _emit_lock_failure(exc: Exception) -> int:
+    """Report lock-acquisition failure without writing any output or report files."""
+    print(f"ERROR: output publish lock unavailable: {exc}", file=sys.stderr, flush=True)
+    print("@@ASSEMBLY@@" + json.dumps({"verdict": "FAIL", "report": None}, ensure_ascii=False, allow_nan=False))
+    return 2
+
+
+def _write_locked_report(out_dir: Path, preview_dir: Path, report: dict[str, Any]) -> int:
+    """Acquire the destination publish lock before writing a standalone QA report."""
+    try:
+        with output_commit_lock(out_dir):
+            return _write_strict_report(preview_dir, report)
+    except OutputCommitLockError as exc:
+        return _emit_lock_failure(exc)
+
+
 def _write_preflight_failure(
-    preview_dir: Path, asset_name: str, manifest_path: Path, failures: list[str]
+    out_dir: Path, preview_dir: Path, asset_name: str, manifest_path: Path, failures: list[str]
 ) -> int:
     report = {
         "verdict": "FAIL",
@@ -557,7 +618,7 @@ def _write_preflight_failure(
         "failures": list(failures),
         "warnings": [],
     }
-    return _write_strict_report(preview_dir, report)
+    return _write_locked_report(out_dir, preview_dir, report)
 
 
 def main() -> int:
@@ -566,14 +627,12 @@ def main() -> int:
     out_dir = Path(args.out_dir).resolve()
     models_dir = out_dir / "Models"
     preview_dir = out_dir / "Preview"
-    tmp_dir = out_dir / "_tmp_asm"
-    preview_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         manifest = load_manifest(manifest_path)
     except Exception as exc:
         return _write_preflight_failure(
-            preview_dir, manifest_path.stem, manifest_path, [f"manifest_load_error: {exc}"]
+            out_dir, preview_dir, manifest_path.stem, manifest_path, [f"manifest_load_error: {exc}"]
         )
 
     asset_name = str(manifest.get("name", manifest_path.stem)) if isinstance(manifest, dict) else manifest_path.stem
@@ -584,7 +643,7 @@ def main() -> int:
     mesh_check = validate_manifest_meshes(manifest, manifest_path.parent)
     preflight_errors = manifest_check["errors"] + numeric_check["errors"] + mesh_check["errors"]
     if preflight_errors:
-        return _write_preflight_failure(preview_dir, asset_name, manifest_path, preflight_errors)
+        return _write_preflight_failure(out_dir, preview_dir, asset_name, manifest_path, preflight_errors)
 
     qa_cfg = numeric_check["qa"]
     max_gap_m = qa_cfg["max_parent_gap_m"]
@@ -596,8 +655,12 @@ def main() -> int:
     aabbs: dict[str, tuple[Vector, Vector]] = {}
     part_bvhs: dict[str, Any] = {}
 
+    # Shift all part `location_m` values by a shared float64 anchor before creating Blender float32
+    # vertices so distant placements (e.g., X=20m or X=50m) retain sub-micron contact precision.
+    anchor, local_parts = compute_local_assembly_frame(manifest.get("parts", []))
+
     try:
-        for part in manifest.get("parts", []):
+        for part in local_parts:
             pid = str(part["id"]).strip()
             ob = create_part_object(part, resolved_meshes)
             parts_by_id[pid] = ob
@@ -606,10 +669,10 @@ def main() -> int:
             aabbs[pid] = world_aabb(ob)
     except MeshImportError as exc:
         # Abort before exporting so existing Models/ artifacts are never overwritten
-        return _write_preflight_failure(preview_dir, asset_name, manifest_path, [str(exc)])
+        return _write_preflight_failure(out_dir, preview_dir, asset_name, manifest_path, [str(exc)])
 
     if not parts_by_id:
-        return _write_preflight_failure(preview_dir, asset_name, manifest_path, ["empty_manifest: defined 0 parts"])
+        return _write_preflight_failure(out_dir, preview_dir, asset_name, manifest_path, ["empty_manifest: defined 0 parts"])
 
     # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs & BVHs from actual meshes
     all_mins = [a[0] for a in aabbs.values()]
@@ -720,8 +783,8 @@ def main() -> int:
         "warnings": warnings,
     }
     if verdict == "FAIL":
-        # Preserve any previously accepted Models/ and Preview/ outputs; write only the new QA report
-        return _write_strict_report(preview_dir, report)
+        # Preserve any previously accepted Models/ and Preview/ outputs; write only the new QA report under lock
+        return _write_locked_report(out_dir, preview_dir, report)
 
     # Export GLB, FBX & 4-view preview into a same-filesystem staging dir, then commit atomically with rollback
     glb_out = models_dir / f"{asset_name}_Assembled.glb"
@@ -748,19 +811,36 @@ def main() -> int:
             ob.select_set(True)
         bpy.context.view_layer.objects.active = next(iter(parts_by_id.values()))
 
-        ret_glb = bpy.ops.export_scene.gltf(
-            filepath=str(stage_glb), export_format="GLB", use_selection=True, export_yup=True
-        )
-        if not isinstance(ret_glb, set) or "FINISHED" not in ret_glb:
-            raise RuntimeError(f"GLB exporter did not finish cleanly: {ret_glb!r}")
+        # Restore common XY world placement via node transform during GLB/FBX export only
+        # (Z remains grounded at Z_min = 0), without re-baking large coordinates into float32 vertices.
+        export_xy = Vector((anchor[0], anchor[1], 0.0))
+        has_export_xy = (export_xy.x != 0.0) or (export_xy.y != 0.0)
+        saved_world_mats = {pid: ob.matrix_world.copy() for pid, ob in parts_by_id.items()} if has_export_xy else {}
+        try:
+            if has_export_xy:
+                shift_mat = Matrix.Translation(export_xy)
+                for ob in parts_by_id.values():
+                    ob.matrix_world = shift_mat @ ob.matrix_world
+                bpy.context.view_layer.update()
 
-        ret_fbx = bpy.ops.export_scene.fbx(
-            filepath=str(stage_fbx), use_selection=True, axis_forward="-Z", axis_up="Y"
-        )
-        if not isinstance(ret_fbx, set) or "FINISHED" not in ret_fbx:
-            raise RuntimeError(f"FBX exporter did not finish cleanly: {ret_fbx!r}")
+            ret_glb = bpy.ops.export_scene.gltf(
+                filepath=str(stage_glb), export_format="GLB", use_selection=True, export_yup=True
+            )
+            if not isinstance(ret_glb, set) or "FINISHED" not in ret_glb:
+                raise RuntimeError(f"GLB exporter did not finish cleanly: {ret_glb!r}")
 
-        # Render 4-view assembly preview into staging directory
+            ret_fbx = bpy.ops.export_scene.fbx(
+                filepath=str(stage_fbx), use_selection=True, axis_forward="-Z", axis_up="Y"
+            )
+            if not isinstance(ret_fbx, set) or "FINISHED" not in ret_fbx:
+                raise RuntimeError(f"FBX exporter did not finish cleanly: {ret_fbx!r}")
+        finally:
+            if has_export_xy:
+                for pid, ob in parts_by_id.items():
+                    ob.matrix_world = saved_world_mats[pid]
+                bpy.context.view_layer.update()
+
+        # Render 4-view assembly preview into staging directory (in local frame aligned with camera/lights)
         scene = bpy.context.scene
         scene.render.engine = "CYCLES"
         scene.cycles.device = "CPU"
@@ -828,35 +908,45 @@ def main() -> int:
         serialized_ok = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
         stage_report.write_text(serialized_ok, encoding="utf-8")
 
-        with output_commit_lock(out_dir):
-            commit_staged_outputs(
-                {
-                    "glb": (stage_glb, glb_out),
-                    "fbx": (stage_fbx, fbx_out),
-                    "preview_sheet": (stage_sheet, preview_sheet),
-                    "qa_report": (stage_report, rep_out),
-                },
-                backup_dir=stage_backup,
-                acquire_lock=False,
-            )
-            print(
-                "@@ASSEMBLY@@"
-                + json.dumps({"verdict": report["verdict"], "report": str(rep_out)}, ensure_ascii=False, allow_nan=False)
-            )
-            return 0
-    except RollbackIncompleteError as exc:
-        preserved_backup_dir = exc.preserved_backup_dir
-        report["verdict"] = "FAIL"
-        report["failures"].append(f"export_rollback_incomplete: {exc}")
-        report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
-        with output_commit_lock(out_dir):
-            return _write_strict_report(preview_dir, report)
+        # Separate lock acquisition failure from post-lock commit failure:
+        # - Lock denial / timeout never retries the lock and never touches any shared final file.
+        # - Post-lock commit, rollback, and failure-report writing complete within ONE held lock.
+        try:
+            with output_commit_lock(out_dir):
+                try:
+                    commit_staged_outputs(
+                        {
+                            "glb": (stage_glb, glb_out),
+                            "fbx": (stage_fbx, fbx_out),
+                            "preview_sheet": (stage_sheet, preview_sheet),
+                            "qa_report": (stage_report, rep_out),
+                        },
+                        backup_dir=stage_backup,
+                        acquire_lock=False,
+                    )
+                    print(
+                        "@@ASSEMBLY@@"
+                        + json.dumps({"verdict": report["verdict"], "report": str(rep_out)}, ensure_ascii=False, allow_nan=False)
+                    )
+                    return 0
+                except RollbackIncompleteError as exc:
+                    preserved_backup_dir = exc.preserved_backup_dir
+                    report["verdict"] = "FAIL"
+                    report["failures"].append(f"export_rollback_incomplete: {exc}")
+                    report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
+                    return _write_strict_report(preview_dir, report)
+                except Exception as exc:
+                    report["verdict"] = "FAIL"
+                    report["failures"].append(f"export_commit_failed: {exc}")
+                    report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
+                    return _write_strict_report(preview_dir, report)
+        except OutputCommitLockError as exc:
+            return _emit_lock_failure(exc)
     except Exception as exc:
         report["verdict"] = "FAIL"
         report["failures"].append(f"export_commit_failed: {exc}")
         report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
-        with output_commit_lock(out_dir):
-            return _write_strict_report(preview_dir, report)
+        return _write_locked_report(out_dir, preview_dir, report)
     finally:
         if preserved_backup_dir is None:
             shutil.rmtree(stage_root, ignore_errors=True)

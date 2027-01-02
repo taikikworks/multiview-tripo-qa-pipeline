@@ -87,13 +87,16 @@ jobs:
           from multiview_qa.part_split import load_part_split_manifest
           from multiview_qa.providers import get_provider
           from multiview_qa.qa.assembly import (
+            OutputCommitLockDeniedError,
             RollbackIncompleteError,
             _resolve_commit_lock_path,
             build_mesh_bvh,
             commit_staged_outputs,
+            compute_local_assembly_frame,
             evaluate_assembly_geometry,
             evaluate_part_contact,
             filter_positive_area_triangles,
+            imported_triangle_has_area,
             mesh_surface_distance,
             resolve_part_generator,
             validate_manifest_meshes,
@@ -185,7 +188,7 @@ jobs:
 
           # Verify v0.5.8 destination-anchored lock path invariance across TEMP/TMP/TMPDIR & 4-file rollback
           with tempfile.TemporaryDirectory() as td_lock:
-            import os
+            import os, struct
             from unittest.mock import patch
             dest_d = Path(td_lock).resolve() / "pub_out"
             dest_d.mkdir()
@@ -194,6 +197,27 @@ jobs:
             with patch.dict(os.environ, {"TEMP": str(Path(td_lock)/"t2"), "TMP": str(Path(td_lock)/"t2"), "TMPDIR": str(Path(td_lock)/"t2")}):
               lp2 = _resolve_commit_lock_path(dest_d)
             assert lp1 == lp2 and lp1.parent == dest_d.parent, (lp1, lp2)
+
+            # Verify v0.5.9 float32 area check, local anchor frame & strict lock denial (no fallback)
+            f32 = lambda p: struct.unpack("<3f", struct.pack("<3f", *p))
+            assert not imported_triangle_has_area(f32((0.005,0.004,0)), f32((0.006,0.005,0.001)), f32((0.007,0.006,0.002)))
+            assert imported_triangle_has_area(f32((0,0,0)), f32((0.0001,0,0)), f32((0,0.000001,0)))
+            anc, sh = compute_local_assembly_frame([{"id":"b","location_m":[20,0,0.005]},{"id":"c","location_m":[20.018,0,0.005]}])
+            assert anc == (20.0, 0.0, 0.005) and abs(sh[1]["location_m"][0] - 0.018) <= 1e-12, (anc, sh)
+            (dest_d / "m.glb").write_bytes(b"OLD")
+            st_d = Path(td_lock) / "st_deny"; st_d.mkdir()
+            (st_d / "m.glb").write_bytes(b"NEW")
+            ro = os.open
+            def _deny_l(p, fl, *a, **kw):
+              if Path(p).resolve() == lp1: raise PermissionError("denied")
+              return ro(p, fl, *a, **kw)
+            with patch("os.open", side_effect=_deny_l):
+              try:
+                commit_staged_outputs({"glb": (st_d/"m.glb", dest_d/"m.glb")}, Path(td_lock)/"bk_deny")
+                raise AssertionError("Expected OutputCommitLockDeniedError")
+              except OutputCommitLockDeniedError:
+                assert (dest_d / "m.glb").read_bytes() == b"OLD"
+                assert not (dest_d / ".multiview_qa_publish.lock").exists()
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"

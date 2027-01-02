@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.9] - 2027-01-02
+
+### Fixed
+- **Float32-Aware Imported Degenerate Triangle Exclusion (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `imported_triangle_has_area()` propagating exact IEEE-754 float32 half-ULP bounds into triangle cross-product components while preserving generic float64 `_triangle_has_positive_area()` and `build_mesh_bvh(ignore_degenerate=False)`.
+  - `_bmesh_face_has_positive_area()` now uses `imported_triangle_has_area()` for both triangles and polygon candidate triangles: diagonal collinear bridges (`diagonal.obj`, float32 area `~4.25e-7 mm²`) are excluded so floating parts fail at exact `40.000 mm` (`13` triangles, `FAIL`, exit `2`), pure diagonal lines (`line_only.obj`) fail as `degenerate_mesh` (`0` triangles), and valid tiny triangles (`0.1 mm × 0.001 mm`) and quads remain preserved.
+- **External Mesh UV Preservation by Default (`blender/blender_assemble_parts.py`):**
+  - `import_required_mesh()` now inspects UV layers per object *before* joining, preserving all existing UV layers, active selection, seams, materials, shading, and per-loop UVs (including overlapping or out-of-`[0,1]` coordinates) while Smart-projecting ONLY UV-less imported objects (matching active UV layer names on mixed-UV imports).
+  - `create_part_object()` preserves imported UVs by default (opt-in re-projection only via `reproject_uv: true` / `force_reproject_uv=True`) and uses `try/finally` to guarantee `OBJECT` mode restoration; procedural parts retain automatic Smart UV projection.
+- **Translation-Invariant Contact Precision via Shared Float64 Local Anchor Frame (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `compute_local_assembly_frame()` shifting all part `location_m` values by a common float64 anchor (without mutating input manifests) before building Blender float32 vertices so `8.0 mm` boundary gaps remain exact at `0 m`, `20 m`, and `50 m` (`8.0000 mm` `PASS`, `7.9000 mm` `PASS`, `8.1000 mm` `FAIL`).
+  - GLB and FBX exports restore the common XY world translation via node transforms (keeping Z grounded and restoring local transforms in `finally` before preview rendering), keeping re-imported part X centers within `0.01 mm` of design coordinates.
+- **Single Canonical Publish Lock & Fail-Closed Lock Denial (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Removed the `PermissionError` fallback from `<target_dir.parent>/.<target_dir.name>.multiview_qa_publish.lock` to `<target_dir>/.multiview_qa_publish.lock` in `output_commit_lock()`; added `OutputCommitLockError` and `OutputCommitLockDeniedError(OutputCommitLockError, PermissionError)` (plus `OutputCommitLockTimeoutError`).
+  - Any process unable to open or acquire the canonical lock (or explicit shared `lock_path`) aborts before any backup or file write (`0` writes).
+  - In `blender_assemble_parts.py`, all standalone failure report writes also acquire the same lock; lock acquisition failures are cleanly separated from post-lock commit failures, logging the reason to `stderr`, emitting `@@ASSEMBLY@@{"verdict": "FAIL", "report": null}`, exiting `2`, and leaving existing outputs and `assembly_qa_report.json` byte-for-byte untouched. Commit, rollback, and failure-report writes complete inside a single held lock.
+
+### Added
+- Added formal regression suite `tests/test_v059_fixes.py` covering float32 diagonal collinear vs. tiny valid/quad/scaled/rotated triangles, seam-split/mixed-UV/multi-UV-layer/UV-less external mesh UVs, 20 m/50 m/negative/Y-Z/rotated/swapped-order boundary contact precision & export centers, strict no-fallback lock denial, and Blender CLI lock denial/timeout preservation.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` assertions for wheel and sdist installs (Blender-free) to verify `imported_triangle_has_area()`, `compute_local_assembly_frame()`, and `OutputCommitLockDeniedError` zero-write enforcement.
+
 ## [0.5.8] - 2027-01-02
 
 ### Fixed
