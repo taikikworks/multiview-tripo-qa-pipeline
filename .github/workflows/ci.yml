@@ -90,9 +90,11 @@ jobs:
             OutputCommitLockDeniedError,
             RollbackIncompleteError,
             _resolve_commit_lock_path,
+            apply_float64_offset,
             build_mesh_bvh,
             commit_staged_outputs,
             compute_local_assembly_frame,
+            compute_order_independent_frame,
             evaluate_assembly_geometry,
             evaluate_part_contact,
             filter_positive_area_triangles,
@@ -218,6 +220,18 @@ jobs:
               except OutputCommitLockDeniedError:
                 assert (dest_d / "m.glb").read_bytes() == b"OLD"
                 assert not (dest_d / ".multiview_qa_publish.lock").exists()
+
+            # Verify v0.5.10 order-independent frame, 6-permutation triangle area, and strict reproject_uv bool
+            import itertools
+            thin = tuple(f32(p) for p in ((1.0,1.0,0.0),(1.005,1.005,0.0),(1.01,1.0100006,0.0)))
+            assert all(imported_triangle_has_area(*perm) for perm in itertools.permutations(thin))
+            diag = tuple(f32(p) for p in ((0.005,0.004,0.0),(0.006,0.005,0.001),(0.007,0.006,0.002)))
+            assert not any(imported_triangle_has_area(*perm) for perm in itertools.permutations(diag))
+            pts3 = [{"id":"ref","location_m":[0,0,0.005]},{"id":"base","location_m":[50,0,0.005]},{"id":"child","location_m":[50.018003,0,0.005]}]
+            origs = {compute_order_independent_frame(list(p))[0] for p in itertools.permutations(pts3)}
+            assert len(origs) == 1, origs
+            chk_bad_uv = validate_manifest_parts({"parts": [{"id": "panel", "reproject_uv": "false"}]})
+            assert not chk_bad_uv["ok"] and "reproject_uv" in " ".join(chk_bad_uv["errors"]), chk_bad_uv
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"

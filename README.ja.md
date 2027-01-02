@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.9"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.10"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -93,14 +93,14 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **float32 退化面除外・外部 UV 既定保持・基準点精度維持・単一ロック停止仕様 (`v0.5.9`):**
+> **記載順非依存の float64 距離計算・異名 UV 共通化・6 順列面積判定・厳密 `reproject_uv` (`v0.5.10`):**
 > - **状態ファイル共有条件（`GateSession`）:** 同一ローカルファイルシステム上で複数スレッドや別プロセスが同じ `--state-json` を共有する場合、固定の別ファイル `<state>.lock`（Windows: `msvcrt.locking` / POSIX: `fcntl.flock`＋プロセス内スレッドロック）と一意な一時ファイル経由の `os.replace()` で「最新読込 → 検証 → 判定 → 保存」を直列化します（古いスナップショットの直接 `save()` は `ConcurrentStateModificationError` で拒否）。
 > - **予算入力検証と「見積省略／明示 `0`」:** Gate・Runner・`TripoProvider` は負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否し、破損 state は `CORRUPTED_STATE`（終了コード `2`）で原本を保護します。有効上限（`0` を含む）の下で `next_attempt_estimated_credits` の省略・`null` は費用不明として停止し、明示的な `0` のみ 0 クレジット見積として扱います。
-> - **対応生成名・float32 退化判定・外部 UV 既定保持・基準点計算・単一ロック（`qa/assembly.py` + `blender_assemble_parts.py`）:**
+> - **複数部品の距離計算・UV 結合仕様・`reproject_uv` 厳密検証・単一ロック（`qa/assembly.py` + `blender_assemble_parts.py`）:**
 >   - **対応する `generator`:** `mesh` 未指定の部品は `procedural_box`（`generator` 省略時の既定）と `procedural_cylinder` のみ対応します。未知文字列・空文字・空白のみ・`null`・真偽値・数値・配列・オブジェクトは事前検査で部品 ID・項目名・入力値付きエラー（終了コード `2`）として拒否します。
->   - **float32 誤差考慮の退化面除去と float64 共通基準点:** 手続き立体部品の `size_m` は 3 成分すべて有限かつ **0 より大きい値（`> 0`）** が必須です。外部メッシュは float32 の半 ULP 誤差伝播を含む `imported_triangle_has_area()` で変換前後に面積 0 面（斜め共線 3 点を含む）と孤立頂点を除去し、正面積面が 0 枚の部品は `degenerate_mesh` で `FAIL` となります。配置計算は全パーツ共通の float64 基準点（`compute_local_assembly_frame`）で原点付近へ移して接触距離・接地・プレビューを評価し、GLB/FBX 出力時のみノード変換で共通の X・Y 位置を復元するため、20 m・50 m 移動後も 8 mm 境界判定と出力位置の両方を高精度に維持します。
->   - **外部メッシュの既存 UV 既定保持と反転面補正:** 明示した `mesh`（`.glb/.gltf/.fbx/.obj`）は実ロード元マニフェストの親ディレクトリ基準で解決し、共有メッシュデータブロックの独立複製・親階層変換の 1 回適用・負行列式変換時の面反転補正を行います。**外部メッシュは結合前にオブジェクト単位で UV を確認し、既存の UV レイヤー・アクティブ選択・シーム・材質・面コーナー UV（重なりや 0〜1 範囲外を含む）を既定でそのまま保持します**（UV 未設定オブジェクトのみ結合前に自動展開、手続き立体は従来通り自動展開、外部メッシュの強制再展開は `reproject_uv: true` 明示時のみ）。
->   - **単一ロック固定・取得失敗時の即時停止・4 ファイル一括保存:** すべての出力先書き込み（`PASS`/`WARN` の GLB・FBX・PNG・レポート 4 ファイル一括置換および `FAIL` 時のレポート単独更新）は、`TEMP`/`TMP`/`TMPDIR` に依存しない単一の既定ロック `<out_dir.parent>/.<out_dir.name>.multiview_qa_publish.lock`（または全プロセス共通で明示指定した `lock_path`）を取得して直列化します。**権限不足やタイムアウトでロックを取得できない場合、別ファイルや `TEMP` へフォールバックせず即座に停止します**（ライブラリは `OutputCommitLockDeniedError` / `OutputCommitLockTimeoutError` を送出し置換 0 回、Blender CLI は標準エラーに理由を出力して `@@ASSEMBLY@@{"verdict": "FAIL", "report": null}`・終了コード `2` を返し、既存のモデル・画像・レポートを 1 バイトも変更しません）。取得後の置換・復元・失敗レポート記録は同一ロック区間で完結します（復元まで二重失敗時は未復旧 `.bak` を保全して `RollbackIncompleteError`）。
+>   - **複数部品の距離計算と 6 順列不変の float32 退化判定:** 手続き立体部品の `size_m` は 3 成分すべて有限かつ **0 より大きい値（`> 0`）** が必須です。外部メッシュの退化面判定（`imported_triangle_has_area()`）は 3 頂点すべてを起点とした対称な float32 半 ULP 誤差評価により全 6 順列で一致し（正面積面 0 枚は `degenerate_mesh`）、変換前後に退化面と孤立頂点を除去します。複数部品の配置・接地・AABB・BVH・接触距離は、入力順に依存しない各軸 `(min + max) / 2` 原点（`compute_order_independent_frame`）と各部品の `location_m` 差分をすべて Python `float64` で加算して計算するため、独立部品が先頭にあっても 20 m・50 m 先の境界距離（8.000 / 8.003 mm）がブレません。GLB/FBX 出力時のみノード変換で元の X・Y と接地済み Z を 1 回設定します。
+>   - **外部メッシュ UV の結合仕様と `reproject_uv` の有効値・誤指定時の挙動:** 明示した `mesh`（`.glb/.gltf/.fbx/.obj`）は既存の UV レイヤー・シーム・範囲外 UV・材質参照を既定で保持します（UV 未設定オブジェクトのみ結合前に自動展開）。結合対象の複数オブジェクト間でアクティブ UV 名が異なる場合（例: `NamedA` と `NamedB`）やアクティブ UV が先頭でない場合は、既存名と衝突しない共通 UV チャンネルを先頭（index 0・アクティブ・レンダー用）へ面コーナー単位で複製し、元の名前付きレイヤーと材質参照も併せて保護します（Blender の 8 レイヤー上限を超える場合は保存前に `uv_layer_limit_exceeded` で停止）。`reproject_uv` は **厳密な真偽値（JSON/YAML の `true` / `false`）のみ** を受け付け、省略または `false` は既存 UV を維持、`true` のみ再展開します。`"false"`・`"0"`・`0`・`1`・`null`・`[]`・`{}` 等の非真偽値は事前検査で拒否（終了コード `2`、`outputs` はすべて `null`、既存 GLB・FBX・PNG をバイト一致で保護）します。
+>   - **単一ロック固定・取得失敗時の即時停止・4 ファイル一括保存:** すべての出力先書き込み（`PASS`/`WARN` の 4 ファイル一括置換および `FAIL` 時のレポート単独更新）は、`TEMP`/`TMP`/`TMPDIR` に依存しない単一の既定ロック `<out_dir.parent>/.<out_dir.name>.multiview_qa_publish.lock`（または全プロセス共通で明示指定した `lock_path`）を取得して直列化します。**権限不足やタイムアウトでロックを取得できない場合、別ファイルや `TEMP` へフォールバックせず即座に停止します**（ライブラリは `OutputCommitLockDeniedError` / `OutputCommitLockTimeoutError` を送出し置換 0 回、Blender CLI は標準エラーに理由を出力して `@@ASSEMBLY@@{"verdict": "FAIL", "report": null}`・終了コード `2` を返し、既存のモデル・画像・レポートを 1 バイトも変更しません）。取得後の置換・復元・失敗レポート記録は同一ロック区間で完結します（復元まで二重失敗時は未復旧 `.bak` を保全して `RollbackIncompleteError`）。
 > - **ブラインド作業フォルダ保護:** `stage_blind_images()` は実行ごとの専用 `blind_<unique>` サブディレクトリを使用し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影

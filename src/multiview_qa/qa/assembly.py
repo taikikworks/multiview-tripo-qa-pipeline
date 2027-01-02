@@ -693,33 +693,26 @@ def _float32_half_ulp(x: float) -> float:
     return 2.0 ** (max(math.frexp(ax)[1] - 24, -149) - 1)
 
 
-def imported_triangle_has_area(a: Sequence[float], b: Sequence[float], c: Sequence[float]) -> bool:
-    """Return True iff an imported float32-rounded triangle `(a, b, c)` has area exceeding float32 ULP noise.
+def _imported_triangle_has_area_from_origin(a: Vec3, b: Vec3, c: Vec3) -> bool:
+    """Check whether triangle `(a, b, c)` has area exceeding float32 ULP error from origin `a`.
 
-    Designed for meshes imported through 32-bit float pipelines (e.g., Blender `MeshVertex.co`)
-    where mathematically collinear diagonal vertices acquire tiny nonzero cross-products upon
-    float32 storage. Requires passing the generic float64 `_triangle_has_positive_area()` test
-    AND having at least one cross-product component strictly exceed propagated half-ULP bounds.
+    Symmetric under swapping `b` and `c` because `|u_i*v_j - u_j*v_i|` and
+    `_prod_err(i, j) + _prod_err(j, i)` are both invariant under `(u, du) <-> (v, dv)`.
     """
-    va = _as_vec3(a)
-    vb = _as_vec3(b)
-    vc = _as_vec3(c)
-    if not (_is_finite_vec3(va) and _is_finite_vec3(vb) and _is_finite_vec3(vc)):
-        return False
-    if not _triangle_has_positive_area(va, vb, vc):
+    if not _triangle_has_positive_area(a, b, c):
         return False
 
-    u = (vb[0] - va[0], vb[1] - va[1], vb[2] - va[2])
-    v = (vc[0] - va[0], vc[1] - va[1], vc[2] - va[2])
+    u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    v = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
     du = (
-        _float32_half_ulp(vb[0]) + _float32_half_ulp(va[0]),
-        _float32_half_ulp(vb[1]) + _float32_half_ulp(va[1]),
-        _float32_half_ulp(vb[2]) + _float32_half_ulp(va[2]),
+        _float32_half_ulp(b[0]) + _float32_half_ulp(a[0]),
+        _float32_half_ulp(b[1]) + _float32_half_ulp(a[1]),
+        _float32_half_ulp(b[2]) + _float32_half_ulp(a[2]),
     )
     dv = (
-        _float32_half_ulp(vc[0]) + _float32_half_ulp(va[0]),
-        _float32_half_ulp(vc[1]) + _float32_half_ulp(va[1]),
-        _float32_half_ulp(vc[2]) + _float32_half_ulp(va[2]),
+        _float32_half_ulp(c[0]) + _float32_half_ulp(a[0]),
+        _float32_half_ulp(c[1]) + _float32_half_ulp(a[1]),
+        _float32_half_ulp(c[2]) + _float32_half_ulp(a[2]),
     )
 
     def _prod_err(i: int, j: int) -> float:
@@ -731,13 +724,30 @@ def imported_triangle_has_area(a: Sequence[float], b: Sequence[float], c: Sequen
     )
 
 
+def imported_triangle_has_area(a: Sequence[float], b: Sequence[float], c: Sequence[float]) -> bool:
+    """Return True iff an imported float32-rounded triangle `(a, b, c)` has area exceeding float32 ULP noise.
+
+    Evaluates all 3 vertices as origin (`(a, b, c)`, `(b, c, a)`, `(c, a, b)`) with symmetric
+    edge-error bounds so the result is strictly invariant across all 6 vertex permutations
+    without modifying vertex order or face normals.
+    """
+    va = _as_vec3(a)
+    vb = _as_vec3(b)
+    vc = _as_vec3(c)
+    if not (_is_finite_vec3(va) and _is_finite_vec3(vb) and _is_finite_vec3(vc)):
+        return False
+    return any(
+        _imported_triangle_has_area_from_origin(p, q, r)
+        for p, q, r in ((va, vb, vc), (vb, vc, va), (vc, va, vb))
+    )
+
+
 def compute_local_assembly_frame(
     parts: Sequence[Mapping[str, Any]],
 ) -> tuple[Vec3, list[dict[str, Any]]]:
     """Shift all part `location_m` coordinates by a common float64 anchor without mutating inputs.
 
-    Uses the first part's `location_m` (default `(0.0, 0.0, 0.0)`) as anchor so relative part
-    positions stay near the origin when converted into Blender float32 vertices.
+    Uses the first part's `location_m` (default `(0.0, 0.0, 0.0)`) as anchor (preserved for API compatibility).
     """
     if not parts:
         return (0.0, 0.0, 0.0), []
@@ -755,6 +765,62 @@ def compute_local_assembly_frame(
         cloned["location_m"] = local_loc
         shifted.append(cloned)
     return anchor, shifted
+
+
+def compute_order_independent_frame(
+    parts: Sequence[Mapping[str, Any]],
+) -> tuple[Vec3, dict[str, Vec3], dict[str, Vec3]]:
+    """Compute an order-independent float64 frame origin and per-part offsets without mutating inputs.
+
+    Uses the per-axis midpoint `(min + max) / 2` across all part `location_m` values so any
+    permutation of `parts` yields identical `origin`, `locations`, and `offsets`.
+    Returns `(origin, locations_by_id, offsets_by_id)`.
+    """
+    if not parts:
+        return (0.0, 0.0, 0.0), {}, {}
+    locations: dict[str, Vec3] = {}
+    for part in parts:
+        pid = str(part["id"]).strip()
+        raw_loc = part.get("location_m", (0.0, 0.0, 0.0))
+        locations[pid] = (float(raw_loc[0]), float(raw_loc[1]), float(raw_loc[2]))
+    origin: Vec3 = tuple(
+        (min(axis) + max(axis)) * 0.5 for axis in zip(*locations.values())
+    )  # type: ignore[assignment]
+    offsets: dict[str, Vec3] = {
+        pid: (loc[0] - origin[0], loc[1] - origin[1], loc[2] - origin[2])
+        for pid, loc in locations.items()
+    }
+    return origin, locations, offsets
+
+
+def apply_float64_offset(local_vertices: Sequence[Sequence[float]], offset: Vec3) -> list[Vec3]:
+    """Translate local vertices by a float64 `(dx, dy, dz)` offset without rounding through float32."""
+    dx, dy, dz = float(offset[0]), float(offset[1]), float(offset[2])
+    return [(float(x) + dx, float(y) + dy, float(z) + dz) for x, y, z in local_vertices]
+
+
+def aabb_from_vertices_and_triangles(
+    vertices: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+) -> AABB3:
+    """Compute float64 AABB over vertices used by positive-area triangles (fallback: all vertices)."""
+    if vertices and triangles:
+        try:
+            pos_tris, _ = filter_positive_area_triangles(vertices, triangles)
+        except Exception:
+            pos_tris = []
+        if pos_tris:
+            used_idx = {i for t in pos_tris for i in t}
+            pts = [_as_vec3(vertices[i]) for i in used_idx]
+            return (
+                (min(p[0] for p in pts), min(p[1] for p in pts), min(p[2] for p in pts)),
+                (max(p[0] for p in pts), max(p[1] for p in pts), max(p[2] for p in pts)),
+            )
+    pts_all = [_as_vec3(v) for v in vertices]
+    return (
+        (min(p[0] for p in pts_all), min(p[1] for p in pts_all), min(p[2] for p in pts_all)),
+        (max(p[0] for p in pts_all), max(p[1] for p in pts_all), max(p[2] for p in pts_all)),
+    )
 
 
 def filter_positive_area_triangles(
@@ -1076,6 +1142,11 @@ def validate_manifest_parts(manifest: Mapping[str, Any]) -> dict[str, Any]:
         if pid in defined_ids:
             errors.append(f"duplicate_part_id: part={pid}")
             continue
+        if "reproject_uv" in part and type(part["reproject_uv"]) is not bool:
+            errors.append(
+                f"invalid_reproject_uv: part={pid} reproject_uv must be a boolean "
+                f"(got {type(part['reproject_uv']).__name__}: {part['reproject_uv']!r})"
+            )
         defined_ids.add(pid)
         ordered_ids.append(pid)
         valid_entries.append((pid, part.get("parent")))

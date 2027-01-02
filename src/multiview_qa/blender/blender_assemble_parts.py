@@ -56,6 +56,9 @@ validate_mesh_has_positive_area = _asm_qa.validate_mesh_has_positive_area
 filter_positive_area_triangles = _asm_qa.filter_positive_area_triangles
 imported_triangle_has_area = _asm_qa.imported_triangle_has_area
 compute_local_assembly_frame = _asm_qa.compute_local_assembly_frame
+compute_order_independent_frame = _asm_qa.compute_order_independent_frame
+apply_float64_offset = _asm_qa.apply_float64_offset
+aabb_from_vertices_and_triangles = _asm_qa.aabb_from_vertices_and_triangles
 resolve_part_generator = _asm_qa.resolve_part_generator
 commit_staged_outputs = _asm_qa.commit_staged_outputs
 output_commit_lock = _asm_qa.output_commit_lock
@@ -305,6 +308,66 @@ def prune_degenerate_mesh_geometry(mesh_data: bpy.types.Mesh) -> tuple[int, int]
         bm.free()
 
 
+def _unify_imported_uv_layers(valid_meshes: list[bpy.types.Object], pid: str) -> str | None:
+    """Ensure all `valid_meshes` share the same active UV layer at index 0 before joining.
+
+    If active UV layer names already match and sit at index 0 on every mesh, leaves layers
+    untouched and returns `None`. Otherwise prepends a collision-free unified UV channel at
+    index 0 (`active` + `active_render`) copied per loop from each mesh's active UV while
+    preserving all original named UV layers, seams, out-of-[0,1] UVs, and material UV refs.
+    Raises `MeshImportError` if unifying would exceed Blender's 8-UV-layer limit.
+    """
+    def _active_uv_layer(mesh_data: bpy.types.Mesh):
+        return mesh_data.uv_layers.active or (mesh_data.uv_layers[0] if len(mesh_data.uv_layers) > 0 else None)
+
+    active_names = {_active_uv_layer(m.data).name for m in valid_meshes if _active_uv_layer(m.data) is not None}
+    all_first_is_active = all(
+        len(m.data.uv_layers) > 0 and _active_uv_layer(m.data).name == m.data.uv_layers[0].name
+        for m in valid_meshes
+    )
+    if len(active_names) <= 1 and all_first_is_active:
+        return None
+
+    existing_names = {l.name for m in valid_meshes for l in m.data.uv_layers}
+    if "UVMap" not in existing_names:
+        unified_uv_name = "UVMap"
+    else:
+        suffix = 0
+        while True:
+            cand = "MVQA_ActiveUV" if suffix == 0 else f"MVQA_ActiveUV_{suffix}"
+            if cand not in existing_names:
+                unified_uv_name = cand
+                break
+            suffix += 1
+    if len(existing_names) + 1 > 8:
+        raise MeshImportError(
+            f"uv_layer_limit_exceeded: part={pid} cannot unify distinct active UV layers "
+            f"without exceeding Blender's 8 UV layer limit (existing={sorted(existing_names)})"
+        )
+
+    for m in valid_meshes:
+        me = m.data
+        act_layer = _active_uv_layer(me)
+        active_uv_data = [(float(d.uv.x), float(d.uv.y)) for d in act_layer.data]
+        orig_layers = [
+            (l.name, [(float(d.uv.x), float(d.uv.y)) for d in l.data])
+            for l in me.uv_layers
+        ]
+        while len(me.uv_layers) > 0:
+            me.uv_layers.remove(me.uv_layers[0])
+        common_layer = me.uv_layers.new(name=unified_uv_name, do_init=False)
+        for idx, uv_val in enumerate(active_uv_data):
+            common_layer.data[idx].uv = uv_val
+        for lname, ldata in orig_layers:
+            restored = me.uv_layers.new(name=lname, do_init=False)
+            for idx, uv_val in enumerate(ldata):
+                restored.data[idx].uv = uv_val
+        me.uv_layers.active = common_layer
+        me.uv_layers.active_index = 0
+        common_layer.active_render = True
+    return unified_uv_name
+
+
 def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.types.Object:
     """Import an explicitly specified external mesh file; never fall back to procedural primitives."""
     before = set(bpy.context.scene.objects)
@@ -367,35 +430,46 @@ def import_required_mesh(pid: str, mesh_spec: str, resolved_path: Path) -> bpy.t
         if extra.type != "MESH":
             bpy.data.objects.remove(extra, do_unlink=True)
 
-    # Preserve existing UV layers on every imported mesh object; generate Smart UVs ONLY for
-    # objects that have 0 UV layers BEFORE joining so mixed-UV imports never overwrite valid UVs.
-    preferred_uv_name = "UVMap"
-    first_with_uv: bpy.types.Object | None = None
+    # Discard any imported mesh object that became completely empty after degenerate pruning
+    valid_meshes = [m for m in new_meshes if len(m.data.polygons) > 0]
     for m in new_meshes:
-        if len(m.data.uv_layers) > 0:
-            if first_with_uv is None:
-                first_with_uv = m
-                if m.data.uv_layers.active is not None:
-                    preferred_uv_name = m.data.uv_layers.active.name
-                else:
-                    preferred_uv_name = m.data.uv_layers[0].name
-    for m in new_meshes:
-        if len(m.data.polygons) > 0 and len(m.data.uv_layers) == 0:
-            _smart_project_uvs(m, uv_layer_name=preferred_uv_name)
-
-    bpy.ops.object.select_all(action="DESELECT")
-    for m in new_meshes:
-        m.select_set(True)
-    bpy.context.view_layer.objects.active = first_with_uv if first_with_uv is not None else new_meshes[0]
-    if len(new_meshes) > 1:
-        bpy.ops.object.join()
-    ob = bpy.context.view_layer.objects.active
-    ob.name = pid
-    if len(ob.data.polygons) == 0:
+        if len(m.data.polygons) == 0:
+            bpy.data.objects.remove(m, do_unlink=True)
+    if not valid_meshes:
         raise MeshImportError(
             f"degenerate_mesh: part={pid} has 0 triangles with positive area "
             f"(pruned_degenerate_faces={total_pruned_deg})"
         )
+
+    # Preserve existing UV layers on every imported mesh object; generate Smart UVs ONLY for
+    # objects that have 0 UV layers BEFORE joining so mixed-UV imports never overwrite valid UVs.
+    preferred_uv_name = "UVMap"
+    first_with_uv: bpy.types.Object | None = None
+    for m in valid_meshes:
+        if len(m.data.uv_layers) > 0:
+            if first_with_uv is None:
+                first_with_uv = m
+                act = m.data.uv_layers.active or m.data.uv_layers[0]
+                preferred_uv_name = act.name
+    for m in valid_meshes:
+        if len(m.data.uv_layers) == 0:
+            _smart_project_uvs(m, uv_layer_name=preferred_uv_name)
+
+    unified_uv_name = _unify_imported_uv_layers(valid_meshes, pid)
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for m in valid_meshes:
+        m.select_set(True)
+    bpy.context.view_layer.objects.active = first_with_uv if first_with_uv is not None else valid_meshes[0]
+    if len(valid_meshes) > 1:
+        bpy.ops.object.join()
+    ob = bpy.context.view_layer.objects.active
+    ob.name = pid
+    if unified_uv_name is not None and unified_uv_name in ob.data.uv_layers:
+        common_joined = ob.data.uv_layers[unified_uv_name]
+        ob.data.uv_layers.active = common_joined
+        ob.data.uv_layers.active_index = 0
+        common_joined.active_render = True
     ob["__mvqa_pruned_degenerate_faces"] = int(total_pruned_deg)
     return ob
 
@@ -434,6 +508,7 @@ def create_part_object(
     resolved_meshes: dict[str, Path],
     *,
     force_reproject_uv: bool = False,
+    bake_location: bool = True,
 ) -> bpy.types.Object:
     pid = str(part["id"]).strip()
     is_external = "mesh" in part
@@ -445,22 +520,27 @@ def create_part_object(
     else:
         ob = generate_procedural_part(part)
 
-    # Bake placement transform deterministically into vertices
-    loc = Vector([float(v) for v in part.get("location_m", [0.0, 0.0, 0.0])])
+    # Bake placement rotation (and optionally location) deterministically into vertices.
+    # main() passes bake_location=False and adds manifest `location_m` in Python float64 so
+    # contact distances never depend on part order or suffer float32 coordinate truncation.
     rot = Euler(tuple(math.radians(float(a)) for a in part.get("rotation_deg", [0.0, 0.0, 0.0])), "XYZ")
-    xform = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
+    if bake_location:
+        loc = Vector([float(v) for v in part.get("location_m", [0.0, 0.0, 0.0])])
+        xform = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
+    else:
+        xform = rot.to_matrix().to_4x4()
     ob.data.transform(xform)
     ob.matrix_world = Matrix.Identity(4)
 
     # Procedural parts always receive Smart UVs & smooth shading.
     # External meshes keep their imported UVs, seams, materials, and shading by default
     # (UV-less imported meshes already received UVs per-object in import_required_mesh);
-    # re-projection runs only when explicitly opted in via `reproject_uv: true` / `force_reproject_uv`.
+    # re-projection runs only when boolean `True` is explicitly supplied.
     if not is_external:
         _smart_project_uvs(ob)
         for p in ob.data.polygons:
             p.use_smooth = True
-    elif force_reproject_uv or bool(part.get("reproject_uv", False)):
+    elif force_reproject_uv is True or part.get("reproject_uv", False) is True:
         _smart_project_uvs(ob)
     return ob
 
@@ -652,21 +732,23 @@ def main() -> int:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     parts_by_id: dict[str, bpy.types.Object] = {}
-    aabbs: dict[str, tuple[Vector, Vector]] = {}
+    local_meshes: dict[str, tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]] = {}
     part_bvhs: dict[str, Any] = {}
 
-    # Shift all part `location_m` values by a shared float64 anchor before creating Blender float32
-    # vertices so distant placements (e.g., X=20m or X=50m) retain sub-micron contact precision.
-    anchor, local_parts = compute_local_assembly_frame(manifest.get("parts", []))
+    # Compute an order-independent float64 frame origin & per-part offsets before creating meshes.
+    # Each part keeps rotation baked in local vertices while `location_m` offsets are added in
+    # Python float64 (never rounded through Blender float32 vertices), making contact QA strictly
+    # invariant to part declaration order and distant world offsets.
+    _origin, part_locations, part_offsets = compute_order_independent_frame(manifest.get("parts", []))
 
     try:
-        for part in local_parts:
+        for part in manifest.get("parts", []):
             pid = str(part["id"]).strip()
-            ob = create_part_object(part, resolved_meshes)
+            ob = create_part_object(part, resolved_meshes, bake_location=False)
             parts_by_id[pid] = ob
             if len(ob.data.vertices) == 0:
                 raise MeshImportError(f"empty_mesh: part={pid} has 0 vertices")
-            aabbs[pid] = world_aabb(ob)
+            local_meshes[pid] = extract_world_mesh(ob)
     except MeshImportError as exc:
         # Abort before exporting so existing Models/ artifacts are never overwritten
         return _write_preflight_failure(out_dir, preview_dir, asset_name, manifest_path, [str(exc)])
@@ -674,31 +756,42 @@ def main() -> int:
     if not parts_by_id:
         return _write_preflight_failure(out_dir, preview_dir, asset_name, manifest_path, ["empty_manifest: defined 0 parts"])
 
-    # Ground entire assembly cleanly to Z_min = 0.000m, then recompute world AABBs & BVHs from actual meshes
-    all_mins = [a[0] for a in aabbs.values()]
-    pre_z_min = min(v.z for v in all_mins)
-    if abs(pre_z_min) > 1e-6:
-        for ob in parts_by_id.values():
-            ob.data.transform(Matrix.Translation((0.0, 0.0, -pre_z_min)))
-    bpy.context.view_layer.update()
+    # Compute pre-grounding float64 AABBs & a single shared grounding shift across all parts
+    pre_aabbs = {
+        pid: aabb_from_vertices_and_triangles(apply_float64_offset(verts, part_offsets[pid]), tris)
+        for pid, (verts, tris) in local_meshes.items()
+    }
+    pre_z_min = min(bb[0][2] for bb in pre_aabbs.values())
 
-    post_aabbs: dict[str, tuple[Vector, Vector]] = {pid: world_aabb(ob) for pid, ob in parts_by_id.items()}
-    post_mins = [a[0] for a in post_aabbs.values()]
-    post_maxs = [a[1] for a in post_aabbs.values()]
-    g_min = Vector((min(v.x for v in post_mins), min(v.y for v in post_mins), min(v.z for v in post_mins)))
-    g_max = Vector((max(v.x for v in post_maxs), max(v.y for v in post_maxs), max(v.z for v in post_maxs)))
+    grounded_offsets = {
+        pid: (off[0], off[1], off[2] - pre_z_min)
+        for pid, off in part_offsets.items()
+    }
+    qa_verts_by_id = {
+        pid: apply_float64_offset(verts, grounded_offsets[pid])
+        for pid, (verts, _tris) in local_meshes.items()
+    }
+    post_aabbs_tuples = {
+        pid: aabb_from_vertices_and_triangles(qa_verts_by_id[pid], local_meshes[pid][1])
+        for pid in parts_by_id
+    }
+    post_mins = [a[0] for a in post_aabbs_tuples.values()]
+    post_maxs = [a[1] for a in post_aabbs_tuples.values()]
+    g_min = Vector((min(v[0] for v in post_mins), min(v[1] for v in post_mins), min(v[2] for v in post_mins)))
+    g_max = Vector((max(v[0] for v in post_maxs), max(v[1] for v in post_maxs), max(v[2] for v in post_maxs)))
 
     failures: list[str] = []
     warnings: list[str] = []
     contacts: list[dict[str, Any]] = []
     total_tris = 0
 
-    # Extract final world-space triangles, verify positive area, and build reusable per-part BVH
-    # strictly from positive-area triangles so zero-area stray triangles cannot forge false contact.
+    # Verify positive area and build reusable per-part BVH from grounded float64 vertices
+    # strictly over positive-area triangles so zero-area stray triangles cannot forge false contact.
     bvh_errors: dict[str, str] = {}
     for pid, ob in parts_by_id.items():
         try:
-            verts, tris = extract_world_mesh(ob)
+            verts = qa_verts_by_id[pid]
+            tris = local_meshes[pid][1]
             total_tris += len(tris)
             area_ok, area_err = validate_mesh_has_positive_area(verts, tris, pid)
             if not area_ok and area_err is not None:
@@ -733,15 +826,13 @@ def main() -> int:
                 f"({bvh_errors.get(pid) or bvh_errors.get(parent_id)})"
             )
             continue
-        child_bb = post_aabbs[pid]
-        parent_bb = post_aabbs[parent_id]
         cres = evaluate_part_contact(
             part_id=pid,
             parent_id=parent_id,
             child_bvh=part_bvhs[pid],
             parent_bvh=part_bvhs[parent_id],
-            child_aabb=((child_bb[0].x, child_bb[0].y, child_bb[0].z), (child_bb[1].x, child_bb[1].y, child_bb[1].z)),
-            parent_aabb=((parent_bb[0].x, parent_bb[0].y, parent_bb[0].z), (parent_bb[1].x, parent_bb[1].y, parent_bb[1].z)),
+            child_aabb=post_aabbs_tuples[pid],
+            parent_aabb=post_aabbs_tuples[parent_id],
             max_parent_gap_m=max_gap_m,
             max_part_overlap_ratio=max_ov_ratio,
         )
@@ -754,10 +845,6 @@ def main() -> int:
             f"contact_count_mismatch: measured={len(contacts)} expected={manifest_check['expected_contact_count']}"
         )
 
-    post_aabbs_tuples = {
-        pid: ((a_min.x, a_min.y, a_min.z), (a_max.x, a_max.y, a_max.z))
-        for pid, (a_min, a_max) in post_aabbs.items()
-    }
     geom_qa = evaluate_assembly_geometry(post_aabbs_tuples, qa_cfg)
     failures.extend(geom_qa["failures"])
 
@@ -811,17 +898,15 @@ def main() -> int:
             ob.select_set(True)
         bpy.context.view_layer.objects.active = next(iter(parts_by_id.values()))
 
-        # Restore common XY world placement via node transform during GLB/FBX export only
-        # (Z remains grounded at Z_min = 0), without re-baking large coordinates into float32 vertices.
-        export_xy = Vector((anchor[0], anchor[1], 0.0))
-        has_export_xy = (export_xy.x != 0.0) or (export_xy.y != 0.0)
-        saved_world_mats = {pid: ob.matrix_world.copy() for pid, ob in parts_by_id.items()} if has_export_xy else {}
+        # Set each part's exact world XY and grounded Z via node transform once for GLB/FBX export,
+        # without baking large coordinates into float32 vertices; restore in finally.
+        saved_world_mats = {pid: ob.matrix_world.copy() for pid, ob in parts_by_id.items()}
         try:
-            if has_export_xy:
-                shift_mat = Matrix.Translation(export_xy)
-                for ob in parts_by_id.values():
-                    ob.matrix_world = shift_mat @ ob.matrix_world
-                bpy.context.view_layer.update()
+            for pid, ob in parts_by_id.items():
+                wx, wy, _wz = part_locations[pid]
+                gz = grounded_offsets[pid][2]
+                ob.matrix_world = Matrix.Translation(Vector((wx, wy, gz)))
+            bpy.context.view_layer.update()
 
             ret_glb = bpy.ops.export_scene.gltf(
                 filepath=str(stage_glb), export_format="GLB", use_selection=True, export_yup=True
@@ -835,65 +920,73 @@ def main() -> int:
             if not isinstance(ret_fbx, set) or "FINISHED" not in ret_fbx:
                 raise RuntimeError(f"FBX exporter did not finish cleanly: {ret_fbx!r}")
         finally:
-            if has_export_xy:
-                for pid, ob in parts_by_id.items():
-                    ob.matrix_world = saved_world_mats[pid]
-                bpy.context.view_layer.update()
+            for pid, ob in parts_by_id.items():
+                ob.matrix_world = saved_world_mats[pid]
+            bpy.context.view_layer.update()
 
-        # Render 4-view assembly preview into staging directory (in local frame aligned with camera/lights)
-        scene = bpy.context.scene
-        scene.render.engine = "CYCLES"
-        scene.cycles.device = "CPU"
-        scene.cycles.samples = args.qa_samples
-        scene.cycles.use_denoising = True
-        scene.render.resolution_x = scene.render.resolution_y = args.qa_res
-        scene.render.image_settings.file_format = "PNG"
-        scene.render.image_settings.color_mode = "RGB"
-        world = bpy.data.worlds.new("AsmWorld")
-        scene.world = world
-        bg = next(n for n in world.node_tree.nodes if n.type == "BACKGROUND")
-        bg.inputs["Color"].default_value = (0.82, 0.84, 0.86, 1.0)
-        bg.inputs["Strength"].default_value = 0.55
+        # Place parts in the grounded local frame matching g_min/g_max for 4-view Cycles preview
+        try:
+            for pid, ob in parts_by_id.items():
+                ob.matrix_world = Matrix.Translation(Vector(grounded_offsets[pid]))
+            bpy.context.view_layer.update()
 
-        dims = g_max - g_min
-        center = (g_min + g_max) * 0.5
-        md = max(dims.x, dims.y, dims.z, 0.05)
-        for lname, dv, e_mul in [("Key", (1.2, -1.4, 1.5), 140.0), ("Fill", (-1.4, -1.0, 1.1), 80.0)]:
-            ld = bpy.data.lights.new(lname, type="AREA")
-            ld.size = md * 1.3
-            ld.energy = e_mul * (md ** 2)
-            lo = bpy.data.objects.new(lname, ld)
-            bpy.context.collection.objects.link(lo)
-            lo.location = center + Vector(dv) * md
-            lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
+            scene = bpy.context.scene
+            scene.render.engine = "CYCLES"
+            scene.cycles.device = "CPU"
+            scene.cycles.samples = args.qa_samples
+            scene.cycles.use_denoising = True
+            scene.render.resolution_x = scene.render.resolution_y = args.qa_res
+            scene.render.image_settings.file_format = "PNG"
+            scene.render.image_settings.color_mode = "RGB"
+            world = bpy.data.worlds.new("AsmWorld")
+            scene.world = world
+            bg = next(n for n in world.node_tree.nodes if n.type == "BACKGROUND")
+            bg.inputs["Color"].default_value = (0.82, 0.84, 0.86, 1.0)
+            bg.inputs["Strength"].default_value = 0.55
 
-        cam_d = bpy.data.cameras.new("AsmCam")
-        cam_d.clip_start = 0.001
-        cam_o = bpy.data.objects.new("AsmCam", cam_d)
-        bpy.context.collection.objects.link(cam_o)
-        scene.camera = cam_o
+            dims = g_max - g_min
+            center = (g_min + g_max) * 0.5
+            md = max(dims.x, dims.y, dims.z, 0.05)
+            for lname, dv, e_mul in [("Key", (1.2, -1.4, 1.5), 140.0), ("Fill", (-1.4, -1.0, 1.1), 80.0)]:
+                ld = bpy.data.lights.new(lname, type="AREA")
+                ld.size = md * 1.3
+                ld.energy = e_mul * (md ** 2)
+                lo = bpy.data.objects.new(lname, ld)
+                bpy.context.collection.objects.link(lo)
+                lo.location = center + Vector(dv) * md
+                lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
 
-        tiles: list[Path] = []
-        for vn, ct, dv in [
-            ("front", "ORTHO", Vector((0, -1, 0))),
-            ("side", "ORTHO", Vector((1, 0, 0))),
-            ("top", "ORTHO", Vector((0, 0, 1))),
-            ("hero", "PERSP", Vector((0.75, -1.0, 0.55)).normalized()),
-        ]:
-            cam_d.type = ct
-            if ct == "ORTHO":
-                cam_d.ortho_scale = md * 1.22
-                loc = center + dv * (md * 2.5)
-            else:
-                cam_d.lens = 50.0
-                loc = center + dv * (md * 1.85)
-            up = Vector((0, 1, 0)) if vn == "top" else Vector((0, 0, 1))
-            aim_cam(cam_o, loc, center, up)
-            out_p = stage_tmp / f"asm_{vn}.png"
-            scene.render.filepath = str(out_p)
-            bpy.ops.render.render(write_still=True)
-            tiles.append(out_p)
-        save_grid(tiles, stage_sheet, cols=2, rows=2)
+            cam_d = bpy.data.cameras.new("AsmCam")
+            cam_d.clip_start = 0.001
+            cam_o = bpy.data.objects.new("AsmCam", cam_d)
+            bpy.context.collection.objects.link(cam_o)
+            scene.camera = cam_o
+
+            tiles: list[Path] = []
+            for vn, ct, dv in [
+                ("front", "ORTHO", Vector((0, -1, 0))),
+                ("side", "ORTHO", Vector((1, 0, 0))),
+                ("top", "ORTHO", Vector((0, 0, 1))),
+                ("hero", "PERSP", Vector((0.75, -1.0, 0.55)).normalized()),
+            ]:
+                cam_d.type = ct
+                if ct == "ORTHO":
+                    cam_d.ortho_scale = md * 1.22
+                    loc = center + dv * (md * 2.5)
+                else:
+                    cam_d.lens = 50.0
+                    loc = center + dv * (md * 1.85)
+                up = Vector((0, 1, 0)) if vn == "top" else Vector((0, 0, 1))
+                aim_cam(cam_o, loc, center, up)
+                out_p = stage_tmp / f"asm_{vn}.png"
+                scene.render.filepath = str(out_p)
+                bpy.ops.render.render(write_still=True)
+                tiles.append(out_p)
+            save_grid(tiles, stage_sheet, cols=2, rows=2)
+        finally:
+            for pid, ob in parts_by_id.items():
+                ob.matrix_world = saved_world_mats[pid]
+            bpy.context.view_layer.update()
 
         # Stage the success QA report alongside GLB, FBX & preview sheet so all 4 files
         # commit together under one rollback transaction; if saving the report fails, all

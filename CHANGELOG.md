@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.10] - 2027-01-02
+
+### Fixed
+- **Order-Independent Float64 Part Offsets for Contact QA & Export (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `compute_order_independent_frame()`, `apply_float64_offset()`, and `aabb_from_vertices_and_triangles()` while keeping `compute_local_assembly_frame()` backward-compatible.
+  - `blender_assemble_parts.py` now keeps each part rotated in local coordinates and adds `location_m` offsets (shifted by the order-independent per-axis `(min + max) / 2` origin) and shared grounding shift purely in Python `float64` for AABBs, BVHs, and contact QA—never truncating distant placements through Blender `float32` vertices. Exported GLB/FBX apply exact world XY and grounded Z once via node transforms (restored in `finally`).
+  - Across all 6 permutations of 3 parts (`base`, `child`, unrelated `ref`), `20 m` / `8.0000 mm` passes (`exit=0`) and `50 m` / `8.0030 mm` fails (`exit=2`, `floating_part` on `child`) with exact `0.008000 m` / `0.008003 m` gaps and exported centers within `0.001 mm`.
+- **Distinct Active UV Layer Unification on Multi-Object Mesh Join (`blender/blender_assemble_parts.py`):**
+  - Before `bpy.ops.object.join()`, `import_required_mesh()` checks whether all imported meshes already share the same active UV layer at index 0. When active UV layer names differ (e.g., `NamedA` vs `NamedB`) or an object's active UV is not at index 0, prepends a collision-free unified output UV layer at index 0 (`active` and `active_render`) copied per loop from each object's active UV while retaining all original named UV layers, seams, out-of-`[0,1]` coordinates, and material `ShaderNodeUVMap` references.
+  - Fails pre-export with `uv_layer_limit_exceeded` if unifying distinct layers would exceed Blender's 8-UV-layer limit. Both `active` and first (`uv_layers[0]`) channels now match input corner UVs across GLB and FBX.
+- **6-Permutation-Invariant Imported Triangle Area Check (`qa/assembly.py`):**
+  - Refactored `imported_triangle_has_area()` to evaluate all 3 vertices as origin (`(a, b, c)`, `(b, c, a)`, `(c, a, b)`) with symmetric edge-error bounds via `_imported_triangle_has_area_from_origin()`.
+  - All 6 vertex permutations of thin valid triangles (`0.0015 mm²`) pass (`1` triangle) and all 6 permutations of diagonal collinear 3-point faces fail (`0` triangles, `degenerate_mesh`) without altering mesh vertex order or normals.
+- **Strict Boolean Validation for `reproject_uv` (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added strict `type(part["reproject_uv"]) is bool` validation in `validate_manifest_parts()` (distinguishing omitted vs `null` and rejecting `"false"`, `"0"`, `"true"`, `""`, `0`, `1`, `null`, `[]`, `{}` in both JSON and YAML pre-flight with exit code `2`, `outputs=null`, and byte-for-byte protection of existing outputs).
+  - Updated `create_part_object()` to re-project external meshes only when `force_reproject_uv is True or part.get("reproject_uv", False) is True`.
+
+### Added
+- Added formal regression and property-based test suite `tests/test_v0510_fixes.py` covering all 6 part-order permutations, two distant parent-child pairs with negative coordinates & rotation, distinct/colliding/2nd-active/UV-less/limit-exceeding UV layer joins, all 6 vertex permutations of thin valid/collinear/duplicate triangles, and strict boolean `reproject_uv` validation in JSON & YAML with byte-level output protection.
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` assertions (Blender-free) for wheel and sdist installs to verify order-independent frames, 6-permutation `imported_triangle_has_area()`, and strict `reproject_uv` rejection.
+
 ## [0.5.9] - 2027-01-02
 
 ### Fixed
