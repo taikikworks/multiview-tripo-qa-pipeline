@@ -87,6 +87,7 @@ jobs:
           from multiview_qa.part_split import load_part_split_manifest
           from multiview_qa.providers import get_provider
           from multiview_qa.qa.assembly import (
+            BLENDER_MAX_UV_LAYERS,
             OutputCommitLockDeniedError,
             RollbackIncompleteError,
             _resolve_commit_lock_path,
@@ -95,12 +96,16 @@ jobs:
             commit_staged_outputs,
             compute_local_assembly_frame,
             compute_order_independent_frame,
+            compute_preview_camera_framing,
+            compute_required_uv_layers,
             evaluate_assembly_geometry,
             evaluate_part_contact,
             filter_positive_area_triangles,
             imported_triangle_has_area,
             mesh_surface_distance,
+            parse_simple_yaml,
             resolve_part_generator,
+            split_float32_translation,
             validate_manifest_meshes,
             validate_manifest_numeric_fields,
             validate_manifest_parts,
@@ -232,6 +237,17 @@ jobs:
             assert len(origs) == 1, origs
             chk_bad_uv = validate_manifest_parts({"parts": [{"id": "panel", "reproject_uv": "false"}]})
             assert not chk_bad_uv["ok"] and "reproject_uv" in " ".join(chk_bad_uv["errors"]), chk_bad_uv
+
+            # Verify v0.5.11 float32 translation split, UV union limit, camera framing & simple YAML comments
+            n_f32, res_f64 = split_float32_translation((4096.0179, -24.982, 0.005))
+            assert abs((n_f32[0] + res_f64[0]) - 4096.0179) <= 1e-12
+            assert abs((n_f32[1] + res_f64[1]) - (-24.982)) <= 1e-12
+            assert compute_required_uv_layers([["Shared","A1","A2","A3","A4"],["Shared","B1","B2","B3","B4"]], ["Shared","Shared"])[0] == 9
+            assert compute_required_uv_layers([["Shared","A1","A2","A3"],["Shared","B1","B2","B3","B4"]], ["Shared","Shared"])[0] == BLENDER_MAX_UV_LAYERS
+            fr800 = compute_preview_camera_framing((-400,-400,0), (400,400,800), (0,-1,0), (0,0,1), is_ortho=True)
+            assert fr800["in_frustum"] and fr800["clip_end"] > fr800["max_depth"], fr800
+            yp = parse_simple_yaml("name: Review\nparts:\n  - id: panel\n    mesh: 'panel #1.obj' # file\n    reproject_uv: false  # preserve\n")
+            assert yp["parts"][0]["mesh"] == "panel #1.obj" and yp["parts"][0]["reproject_uv"] is False, yp
 
           with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "sess.json"

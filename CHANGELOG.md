@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.11] - 2027-01-02
+
+### Fixed
+- **Distant Export Precision & Mandatory Pre-Publish GLB/FBX Re-Import QA (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `split_float32_translation()` decomposing each part's float64 target placement `(wx, wy, gz)` into a `node_f32` coordinate that is exact in IEEE-754 float32 *and* exact under FBX's `100.0` cm scaling (eliminating 1-ULP FBX round-trip drift) plus a small float64 residual applied to a temporary export mesh copy (`ob.data.copy()`, restored and cleaned up in `finally`). Preserves exact parent-child gaps (`7.900 mm` at `0 m` / `±4,096 m`, `7.999 mm` at `150 m`) within `0.001 mm` in both exported GLB and FBX files.
+  - Added isolated pre-publish re-import QA (`_verify_exported_assembly_reimport()`) that reloads *both* staged `GLB` and staged `FBX` into clean empty Blender scenes before `commit_staged_outputs()`, multiplies local vertices by hierarchy transforms in Python `float64` (`extract_world_mesh_f64()`), and re-verifies part presence, positive-area geometry, UV layer counts, world bounds, grounding, and exact parent-child BVH surface distances against pre-export references.
+  - Any single-format export anomaly (including synthetic `gltf`-only or `fbx`-only fault injection) fails closed (`verdict="FAIL"`, exit `2`, `outputs=null`, `export_precision_mismatch` naming format and part ID) while preserving pre-existing GLB, FBX, and 4-view PNG outputs byte-for-byte. Records additive `export_reimport_qa` metrics in `Preview/assembly_qa_report.json`.
+  - *Note on runtime rendering:* Preserving float64-equivalent placement precision inside exported GLB/FBX files is distinct from downstream game-engine float32 vertex-shader rendering precision at extreme world coordinates.
+- **Pre-Join UV Layer Union Limit Checked Before Early Return (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `compute_required_uv_layers()` and moved the `required_count > BLENDER_MAX_UV_LAYERS` (`8`) check *before* `_unify_imported_uv_layers()` returns early when active UV names match at index 0.
+  - Joining meshes that share index-0 `"Shared"` while carrying 9 distinct UV layers in union (`same9.fbx`) now fails pre-export with `uv_layer_limit_exceeded` (exit `2`, existing outputs preserved), while 8-layer unions (`same8.fbx`, `different8.fbx`) continue to pass with all 8 UV layers intact across GLB and FBX re-imports.
+  - *Note on limit scope:* The 8-layer ceiling enforces Blender's re-import compatibility limit (rather than the general glTF 2.0 specification limit) so exported meshes never silently lose UV channels on round-trip.
+- **Scale- & Aspect-Invariant 4-View Preview Camera Framing & Clip Range (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `compute_preview_camera_framing()` projecting all 8 corners of the post-grounding AABB into each view's orthonormal camera basis (`front`, `side`, `top`, `hero`) to compute exact `ortho_scale`, perspective `distance` (with `fill=0.88`), and per-view `clip_start` / `clip_end` (`0 < clip_start < min_depth`, `max_depth < clip_end`).
+  - Fixes perspective edge clipping on `cube1` / `cube80` and `clip_end = 1000 m` disappearance on `cube800` while maintaining uniform ~11–14 px margins across `cube1`, `cube80`, `cube800`, `tall`, and `wide` assets.
+- **Quote-Aware Inline YAML Comment Stripping in Zero-Dependency Fallback Parser (`qa/assembly.py`, `blender/blender_assemble_parts.py`):**
+  - Added `strip_yaml_inline_comment()`, `parse_yaml_scalar()`, and `parse_simple_yaml()` (also selectable explicitly via `load_manifest(..., use_simple_parser=True)`) that strip `# ...` comments outside single/double quotes (handling `''` and `\` escapes) before splitting keys and scalars.
+  - Matches PyYAML for `reproject_uv: false  # preserve UV` (`False`), `true # unwrap` (`True`), quoted paths containing `#` (`'panel #1.obj' # file`), and rejects quoted/unspaced/numeric non-booleans (`"false" # invalid`, `'false' # invalid`, `false#literal`, `0 # invalid`) with exit `2` and existing output preservation.
+
+### Added
+- Added formal regression & property-based test suite `tests/test_v0511_fixes.py` (14 tests: 10 pure-Python invariant tests runnable without Blender + 4 Blender 5.2+ end-to-end tests covering distant GLB/FBX round-trips, single-format fault injection, UV 8/9 union limits, multi-scale preview framing, and simple YAML inline comment parsing).
+- Expanded `.github/workflows/ci.yml` `dist-out-of-tree` assertions for wheel and sdist installs (Blender-free) to verify `split_float32_translation()`, `compute_required_uv_layers()`, `compute_preview_camera_framing()`, and `parse_simple_yaml()`.
+
 ## [0.5.10] - 2027-01-02
 
 ### Fixed

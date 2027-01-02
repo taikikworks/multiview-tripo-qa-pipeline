@@ -11,6 +11,7 @@ import heapq
 import math
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -72,6 +73,511 @@ _BARY_EPS: float = 1e-9
 
 SUPPORTED_MESH_EXTENSIONS: frozenset[str] = frozenset({".glb", ".gltf", ".fbx", ".obj"})
 SUPPORTED_GENERATORS: frozenset[str] = frozenset({"procedural_box", "procedural_cylinder"})
+BLENDER_MAX_UV_LAYERS: int = 8
+
+
+# ---------------------------------------------------------------------------
+# Quote-aware YAML inline comment stripping & zero-dependency manifest parser
+# ---------------------------------------------------------------------------
+
+
+def strip_yaml_inline_comment(line: str) -> str:
+    """Strip a YAML comment (`#` at start of line or preceded by whitespace) outside quotes.
+
+    Preserves `#` inside single-quoted (`'panel #1.obj'`, with `''` escape) and double-quoted
+    (`"panel #1.obj"`, with `\\` escape) strings, as well as unspaced tokens like `false#literal`
+    which YAML 1.2 treats as a plain string rather than a comment.
+    """
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is None:
+            if ch == "'":
+                quote = "'"
+            elif ch == '"':
+                quote = '"'
+            elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return line[:i].rstrip()
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        i += 1
+    if quote is not None:
+        raise ValueError(f"Unclosed {quote} quote in YAML line: {line!r}")
+    return line.rstrip()
+
+
+def _split_yaml_mapping(text: str) -> tuple[str, str] | None:
+    """Split a YAML `key: value` line on the first colon outside quotes followed by space/EOL."""
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is None:
+            if ch == "'":
+                quote = "'"
+            elif ch == '"':
+                quote = '"'
+            elif ch == ":" and (i + 1 == n or text[i + 1] in (" ", "\t")):
+                return text[:i], text[i + 1 :]
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        i += 1
+    return None
+
+
+def _split_yaml_flow_list(inner: str) -> list[str]:
+    """Split comma-separated YAML flow list items while respecting quotes and nested brackets."""
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote is None:
+            if ch == "'":
+                quote = "'"
+                buf.append(ch)
+            elif ch == '"':
+                quote = '"'
+                buf.append(ch)
+            elif ch == "[":
+                depth += 1
+                buf.append(ch)
+            elif ch == "]":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                items.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        elif quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append(inner[i + 1])
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        i += 1
+    items.append("".join(buf))
+    return items
+
+
+def _unquote_yaml_single(s: str) -> str | None:
+    """If `s` is a single complete single-quoted YAML scalar, return its unescaped text."""
+    if len(s) < 2 or not (s.startswith("'") and s.endswith("'")):
+        return None
+    out: list[str] = []
+    i = 1
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            if i + 1 < n and s[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            if i == n - 1:
+                return "".join(out)
+            return None
+        out.append(ch)
+        i += 1
+    return None
+
+
+def _unquote_yaml_double(s: str) -> str | None:
+    """If `s` is a single complete double-quoted YAML scalar, return its unescaped text."""
+    if len(s) < 2 or not (s.startswith('"') and s.endswith('"')):
+        return None
+    escapes = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "b": "\b",
+        "f": "\f",
+        "0": "\0",
+        " ": " ",
+    }
+    out: list[str] = []
+    i = 1
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = s[i + 1]
+            out.append(escapes.get(nxt, nxt))
+            i += 2
+            continue
+        if ch == '"':
+            if i == n - 1:
+                return "".join(out)
+            return None
+        out.append(ch)
+        i += 1
+    return None
+
+
+def parse_yaml_scalar(val: str) -> Any:
+    """Parse a YAML scalar (with quote-aware comment stripping) into Python bool/int/float/None/list/str."""
+    s = strip_yaml_inline_comment(val).strip()
+    if s in ("null", "Null", "NULL", "~", ""):
+        return None
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if s.startswith("'"):
+        unq = _unquote_yaml_single(s)
+        if unq is not None:
+            return unq
+    if s.startswith('"'):
+        unq = _unquote_yaml_double(s)
+        if unq is not None:
+            return unq
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_yaml_scalar(part) for part in _split_yaml_flow_list(inner)]
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def parse_simple_yaml(text: str) -> dict[str, Any]:
+    """Zero-dependency parser for structured YAML manifests (dicts, lists of dicts, inline lists).
+
+    Strips inline `# ...` comments outside single/double quotes before splitting keys and scalars,
+    matching PyYAML's handling of quoted `#` characters and unspaced `false#literal` strings.
+    """
+    lines: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        cleaned = strip_yaml_inline_comment(raw)
+        stripped = cleaned.strip()
+        if not stripped:
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        lines.append((indent, stripped))
+
+    def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
+        if idx >= len(lines):
+            return {}, idx
+        if lines[idx][1].startswith("- "):
+            arr: list[Any] = []
+            while idx < len(lines) and lines[idx][0] >= min_indent and lines[idx][1].startswith("- "):
+                item_indent = lines[idx][0]
+                rest = lines[idx][1][2:].strip()
+                idx += 1
+                kv = _split_yaml_mapping(rest)
+                if kv is not None:
+                    k, v = kv
+                    obj: dict[str, Any] = {k.strip(): parse_yaml_scalar(v) if v.strip() else None}
+                    while idx < len(lines) and lines[idx][0] > item_indent:
+                        sub_ind, sub_txt = lines[idx]
+                        sub_kv = _split_yaml_mapping(sub_txt)
+                        if sub_kv is not None:
+                            sk, sv = sub_kv
+                            idx += 1
+                            if sv.strip():
+                                obj[sk.strip()] = parse_yaml_scalar(sv)
+                            else:
+                                child, idx = parse_block(idx, sub_ind + 1)
+                                obj[sk.strip()] = child
+                        else:
+                            idx += 1
+                    arr.append(obj)
+                else:
+                    arr.append(parse_yaml_scalar(rest))
+            return arr, idx
+
+        out: dict[str, Any] = {}
+        while idx < len(lines) and lines[idx][0] >= min_indent:
+            ind, txt = lines[idx]
+            if txt.startswith("- "):
+                break
+            kv = _split_yaml_mapping(txt)
+            if kv is None:
+                break
+            k, v = kv
+            idx += 1
+            if v.strip():
+                out[k.strip()] = parse_yaml_scalar(v)
+            else:
+                child, idx = parse_block(idx, ind + 1)
+                out[k.strip()] = child
+        return out, idx
+
+    parsed, _ = parse_block(0, 0)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Export translation decomposition, UV union count, and 4-view camera framing
+# ---------------------------------------------------------------------------
+
+
+def _quantize_fbx_gltf_safe_node_coord(value: float) -> float:
+    """Choose a float32-exact node coordinate whose `* 100.0` (FBX cm) product is also float32-exact.
+
+    Blender's FBX exporter multiplies node transforms by 100.0 in float32 before writing cm.
+    An arbitrary float32 with all 24 mantissa bits populated loses up to 1 ULP on `* 100.0 -> * 0.01`.
+    Rounding to an integer (for |value| <= 167,772 m, where |n * 100| < 2^24) or a power-of-2 step
+    with <= 17 significant bits keeps BOTH glTF (`* 1`) and FBX (`* 100`) node translations bit-exact,
+    leaving a tiny float64 residual (`|r| <= 0.5 m` up to 167 km) for local mesh vertices.
+    """
+    if value == 0.0:
+        return 0.0
+    av = abs(value)
+    if av <= 167772.0:
+        cand = float(round(value))
+    else:
+        _, exp = math.frexp(av)
+        step = math.ldexp(1.0, max(0, exp - 17))
+        cand = float(round(value / step) * step)
+    return cand
+
+
+def split_float32_translation(target: Sequence[float]) -> tuple[Vec3, Vec3]:
+    """Decompose a float64 translation `(x, y, z)` into `(node_f32, residual_f64)`.
+
+    `node_f32` is exactly representable in IEEE-754 float32 AND exact under FBX's `100.0` cm
+    scaling, while `residual_f64 = target - node_f32` captures the small remainder (`<= 0.5 m`
+    for coordinates up to 167 km) applied to temporary export mesh copies without distant float32
+    quantization loss.
+    """
+    tx, ty, tz = (
+        validate_finite_number(target[0], "translation[0]"),
+        validate_finite_number(target[1], "translation[1]"),
+        validate_finite_number(target[2], "translation[2]"),
+    )
+    qx = _quantize_fbx_gltf_safe_node_coord(tx)
+    qy = _quantize_fbx_gltf_safe_node_coord(ty)
+    qz = _quantize_fbx_gltf_safe_node_coord(tz)
+    try:
+        nx, ny, nz = struct.unpack("<3f", struct.pack("<3f", qx, qy, qz))
+    except (OverflowError, struct.error) as exc:
+        raise ValueError(f"float32_translation_overflow: target={(tx, ty, tz)} ({exc})") from exc
+    if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nz)):
+        raise ValueError(f"float32_translation_overflow: target={(tx, ty, tz)} rounded to non-finite float32")
+    node_f32: Vec3 = (float(nx), float(ny), float(nz))
+    residual: Vec3 = (tx - node_f32[0], ty - node_f32[1], tz - node_f32[2])
+    return node_f32, residual
+
+
+def compute_required_uv_layers(
+    mesh_uv_layers: Sequence[Sequence[str]],
+    active_uv_names: Sequence[str | None],
+) -> tuple[int, bool, list[str]]:
+    """Compute the union UV layer count required when joining meshes without dropping any UV layer.
+
+    Returns `(required_count, needs_unified_layer, sorted_existing_names)`.
+    Always computes the union across all meshes BEFORE deciding whether a unified layer is needed,
+    so meshes sharing an active layer name at index 0 whose remaining named layers push the union
+    above Blender's 8-UV-layer compatibility limit are caught deterministically.
+    """
+    if len(mesh_uv_layers) != len(active_uv_names):
+        raise ValueError("mesh_uv_layers and active_uv_names must have equal length")
+
+    existing_names: set[str] = set()
+    for layers in mesh_uv_layers:
+        for name in layers:
+            existing_names.add(str(name))
+
+    distinct_active = {str(name) for name in active_uv_names if name is not None}
+    all_first_is_active = all(
+        len(layers) > 0 and act is not None and str(layers[0]) == str(act)
+        for layers, act in zip(mesh_uv_layers, active_uv_names)
+    )
+    needs_unified = not (len(distinct_active) <= 1 and all_first_is_active)
+    required_count = len(existing_names) + (1 if needs_unified else 0)
+    return required_count, needs_unified, sorted(existing_names)
+
+
+def compute_preview_camera_framing(
+    aabb_min: Sequence[float],
+    aabb_max: Sequence[float],
+    view_dir: Sequence[float],
+    up_hint: Sequence[float],
+    *,
+    is_ortho: bool,
+    fill: float = 0.88,
+    lens_mm: float = 50.0,
+    sensor_mm: float = 36.0,
+    aspect: float = 1.0,
+) -> dict[str, Any]:
+    """Compute exact scale- and aspect-invariant camera placement, ortho_scale, and clip range.
+
+    Projects all 8 AABB corners into the right-handed camera basis `(right, up, view_dir)`
+    centered at the AABB midpoint so every corner sits cleanly within `[-fill, +fill]` NDC
+    and strictly inside `(clip_start, clip_end)` across millimeter to kilometer assets.
+    """
+    bmin = _as_vec3(aabb_min)
+    bmax = _as_vec3(aabb_max)
+    if not (_is_finite_vec3(bmin) and _is_finite_vec3(bmax)):
+        raise ValueError(f"Non-finite AABB for camera framing: min={bmin}, max={bmax}")
+    if not (0.0 < fill < 1.0):
+        raise ValueError(f"Camera framing fill must be in (0, 1), got {fill}")
+    if lens_mm <= 0.0 or sensor_mm <= 0.0 or aspect <= 0.0:
+        raise ValueError(f"Camera lens/sensor/aspect must be positive, got {(lens_mm, sensor_mm, aspect)}")
+
+    def _norm(v: Vec3) -> Vec3:
+        mag = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if mag <= 0.0 or not math.isfinite(mag):
+            raise ValueError(f"Cannot normalize zero/non-finite vector {v}")
+        return (v[0] / mag, v[1] / mag, v[2] / mag)
+
+    z_axis = _norm(_as_vec3(view_dir))
+    up_v = _as_vec3(up_hint)
+    x_raw = _cross(up_v, z_axis)
+    x_mag = math.sqrt(_dot(x_raw, x_raw))
+    if x_mag < 1e-6:
+        x_axis: Vec3 = (1.0, 0.0, 0.0)
+    else:
+        x_axis = (x_raw[0] / x_mag, x_raw[1] / x_mag, x_raw[2] / x_mag)
+    y_axis = _norm(_cross(z_axis, x_axis))
+
+    center: Vec3 = (
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    )
+    dx = max(0.0, bmax[0] - bmin[0])
+    dy = max(0.0, bmax[1] - bmin[1])
+    dz = max(0.0, bmax[2] - bmin[2])
+    diag = math.sqrt(dx * dx + dy * dy + dz * dz)
+    extent = max(diag, 1e-4)
+
+    hx, hy, hz = 0.5 * dx, 0.5 * dy, 0.5 * dz
+    proj: list[tuple[float, float, float]] = []
+    for sx in (-hx, hx):
+        for sy in (-hy, hy):
+            for sz in (-hz, hz):
+                r = (sx, sy, sz)
+                proj.append((_dot(r, x_axis), _dot(r, y_axis), _dot(r, z_axis)))
+
+    half_w = max(abs(p[0]) for p in proj)
+    half_h = max(abs(p[1]) for p in proj)
+    min_w = min(p[2] for p in proj)
+    max_w = max(p[2] for p in proj)
+
+    ortho_scale: float | None = None
+    if is_ortho:
+        if aspect >= 1.0:
+            req_scale = max((2.0 * half_w) / fill, (2.0 * half_h * aspect) / fill)
+            view_w = max(req_scale, 1e-4)
+            view_h = view_w / aspect
+        else:
+            req_scale = max((2.0 * half_h) / fill, (2.0 * half_w) / (aspect * fill))
+            view_h = max(req_scale, 1e-4)
+            view_w = view_h * aspect
+        ortho_scale = max(req_scale, 1e-4)
+        dist = max(max_w + max(0.5 * extent, 1e-3), 1.5 * extent)
+        ndc_x_max = (2.0 * half_w) / view_w if view_w > 0.0 else 0.0
+        ndc_y_max = (2.0 * half_h) / view_h if view_h > 0.0 else 0.0
+    else:
+        if aspect >= 1.0:
+            sensor_w = sensor_mm
+            sensor_h = sensor_mm / aspect
+        else:
+            sensor_h = sensor_mm
+            sensor_w = sensor_mm * aspect
+        tan_x = (0.5 * sensor_w) / lens_mm
+        tan_y = (0.5 * sensor_h) / lens_mm
+        req_dist = 0.0
+        for u, v, w in proj:
+            d_u = w + abs(u) / (fill * tan_x)
+            d_v = w + abs(v) / (fill * tan_y)
+            if d_u > req_dist:
+                req_dist = d_u
+            if d_v > req_dist:
+                req_dist = d_v
+        dist = max(req_dist * 1.02, max_w + max(0.25 * extent, 1e-3))
+        ndc_x_max = max(abs(u) / ((dist - w) * tan_x) for u, _v, w in proj)
+        ndc_y_max = max(abs(v) / ((dist - w) * tan_y) for _u, v, w in proj)
+
+    min_depth = dist - max_w
+    max_depth = dist - min_w
+    clip_start = max(1e-6, min_depth * 0.1)
+    if clip_start >= min_depth * 0.5:
+        clip_start = min_depth * 0.25
+    clip_end = max(max_depth * 2.0 + extent, clip_start * 100.0)
+
+    loc: Vec3 = (
+        center[0] + z_axis[0] * dist,
+        center[1] + z_axis[1] * dist,
+        center[2] + z_axis[2] * dist,
+    )
+    in_frustum = (
+        math.isfinite(dist)
+        and 0.0 < clip_start < min_depth
+        and max_depth < clip_end
+        and ndc_x_max < 1.0
+        and ndc_y_max < 1.0
+    )
+    projected_area_nonzero = (half_w > 1e-9) and (half_h > 1e-9)
+
+    return {
+        "location": loc,
+        "target": center,
+        "up": up_v,
+        "x_axis": x_axis,
+        "y_axis": y_axis,
+        "z_axis": z_axis,
+        "distance": dist,
+        "ortho_scale": ortho_scale,
+        "clip_start": clip_start,
+        "clip_end": clip_end,
+        "min_depth": min_depth,
+        "max_depth": max_depth,
+        "ndc_x_max": ndc_x_max,
+        "ndc_y_max": ndc_y_max,
+        "in_frustum": in_frustum,
+        "projected_area_nonzero": projected_area_nonzero,
+    }
 
 
 # ---------------------------------------------------------------------------

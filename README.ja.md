@@ -27,7 +27,7 @@
 通常インストール（wheel / Git URL）には 16 種のプリセット・2 種の分割定義・合成ベンチマークがすべて同梱されています（※Git URL からの `pip install` だけではカレントディレクトリに `examples/` は展開されません）：
 
 ```bash
-pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.10"
+pip install "git+https://github.com/taikikworks/multiview-tripo-qa-pipeline.git@v0.5.11"
 
 # 1. 同梱の 16 プリセット・2 分割定義を確認
 multiview-qa presets
@@ -93,14 +93,15 @@ python scripts/tripo_multiview_runner.py \
 python scripts/tripo_multiview_runner.py --resume --out-glb ./out/raw_tripo.glb
 ```
 
-> **記載順非依存の float64 距離計算・異名 UV 共通化・6 順列面積判定・厳密 `reproject_uv` (`v0.5.10`):**
+> **公開前 GLB/FBX 再読込 QA・遠方書き出し精度・UV 和集合上限・4 視点フレーミング・YAML インラインコメント対応 (`v0.5.11`):**
 > - **状態ファイル共有条件（`GateSession`）:** 同一ローカルファイルシステム上で複数スレッドや別プロセスが同じ `--state-json` を共有する場合、固定の別ファイル `<state>.lock`（Windows: `msvcrt.locking` / POSIX: `fcntl.flock`＋プロセス内スレッドロック）と一意な一時ファイル経由の `os.replace()` で「最新読込 → 検証 → 判定 → 保存」を直列化します（古いスナップショットの直接 `save()` は `ConcurrentStateModificationError` で拒否）。
 > - **予算入力検証と「見積省略／明示 `0`」:** Gate・Runner・`TripoProvider` は負数・`NaN`・`±inf`・真偽値を計算や状態更新・API 送信の前に拒否し、破損 state は `CORRUPTED_STATE`（終了コード `2`）で原本を保護します。有効上限（`0` を含む）の下で `next_attempt_estimated_credits` の省略・`null` は費用不明として停止し、明示的な `0` のみ 0 クレジット見積として扱います。
-> - **複数部品の距離計算・UV 結合仕様・`reproject_uv` 厳密検証・単一ロック（`qa/assembly.py` + `blender_assemble_parts.py`）:**
->   - **対応する `generator`:** `mesh` 未指定の部品は `procedural_box`（`generator` 省略時の既定）と `procedural_cylinder` のみ対応します。未知文字列・空文字・空白のみ・`null`・真偽値・数値・配列・オブジェクトは事前検査で部品 ID・項目名・入力値付きエラー（終了コード `2`）として拒否します。
->   - **複数部品の距離計算と 6 順列不変の float32 退化判定:** 手続き立体部品の `size_m` は 3 成分すべて有限かつ **0 より大きい値（`> 0`）** が必須です。外部メッシュの退化面判定（`imported_triangle_has_area()`）は 3 頂点すべてを起点とした対称な float32 半 ULP 誤差評価により全 6 順列で一致し（正面積面 0 枚は `degenerate_mesh`）、変換前後に退化面と孤立頂点を除去します。複数部品の配置・接地・AABB・BVH・接触距離は、入力順に依存しない各軸 `(min + max) / 2` 原点（`compute_order_independent_frame`）と各部品の `location_m` 差分をすべて Python `float64` で加算して計算するため、独立部品が先頭にあっても 20 m・50 m 先の境界距離（8.000 / 8.003 mm）がブレません。GLB/FBX 出力時のみノード変換で元の X・Y と接地済み Z を 1 回設定します。
->   - **外部メッシュ UV の結合仕様と `reproject_uv` の有効値・誤指定時の挙動:** 明示した `mesh`（`.glb/.gltf/.fbx/.obj`）は既存の UV レイヤー・シーム・範囲外 UV・材質参照を既定で保持します（UV 未設定オブジェクトのみ結合前に自動展開）。結合対象の複数オブジェクト間でアクティブ UV 名が異なる場合（例: `NamedA` と `NamedB`）やアクティブ UV が先頭でない場合は、既存名と衝突しない共通 UV チャンネルを先頭（index 0・アクティブ・レンダー用）へ面コーナー単位で複製し、元の名前付きレイヤーと材質参照も併せて保護します（Blender の 8 レイヤー上限を超える場合は保存前に `uv_layer_limit_exceeded` で停止）。`reproject_uv` は **厳密な真偽値（JSON/YAML の `true` / `false`）のみ** を受け付け、省略または `false` は既存 UV を維持、`true` のみ再展開します。`"false"`・`"0"`・`0`・`1`・`null`・`[]`・`{}` 等の非真偽値は事前検査で拒否（終了コード `2`、`outputs` はすべて `null`、既存 GLB・FBX・PNG をバイト一致で保護）します。
->   - **単一ロック固定・取得失敗時の即時停止・4 ファイル一括保存:** すべての出力先書き込み（`PASS`/`WARN` の 4 ファイル一括置換および `FAIL` 時のレポート単独更新）は、`TEMP`/`TMP`/`TMPDIR` に依存しない単一の既定ロック `<out_dir.parent>/.<out_dir.name>.multiview_qa_publish.lock`（または全プロセス共通で明示指定した `lock_path`）を取得して直列化します。**権限不足やタイムアウトでロックを取得できない場合、別ファイルや `TEMP` へフォールバックせず即座に停止します**（ライブラリは `OutputCommitLockDeniedError` / `OutputCommitLockTimeoutError` を送出し置換 0 回、Blender CLI は標準エラーに理由を出力して `@@ASSEMBLY@@{"verdict": "FAIL", "report": null}`・終了コード `2` を返し、既存のモデル・画像・レポートを 1 バイトも変更しません）。取得後の置換・復元・失敗レポート記録は同一ロック区間で完結します（復元まで二重失敗時は未復旧 `.bak` を保全して `RollbackIncompleteError`）。
+> - **複数部品の遠方書き出し精度・公開前 GLB/FBX 再読込 QA・UV 上限・4 視点撮影・単一ロック（`qa/assembly.py` + `blender_assemble_parts.py`）:**
+>   - **対応する `generator`:** `mesh` 未指定の部品は `procedural_box`（省略時の既定）と `procedural_cylinder` のみ対応します。未知文字列・空文字・空白のみ・`null`・真偽値・数値・配列・オブジェクトは事前検査で部品 ID・項目名・入力値付きエラー（終了コード `2`）として拒否します。
+>   - **遠方配置の書き出し精度保持と公開前 GLB/FBX 再読込 QA:** 手続き立体部品の `size_m` は 3 成分すべて有限かつ `> 0` が必須です。外部メッシュの退化面判定（`imported_triangle_has_area()`）は全 6 順列で一致し（正面積面 0 枚は `degenerate_mesh`）、変換前後に退化面と孤立頂点を除去します。複数部品の配置・接地・BVH 接触距離は記載順非依存の `(min + max) / 2` 原点（`compute_order_independent_frame`）と `float64` オフセットで計算します。書き出し時は `split_float32_translation()` により各部品の配置を GLB・FBX（100 倍 cm スケーリング）の両方で厳密な float32 ノード平行移動と微小な float64 残差（一時メッシュ複製へ適用、終了時復元）へ分解し、`0 m`・`150 m`・`±4,096 m` でも GLB・FBX 双方で 7.900 / 7.999 mm の隙間を 0.001 mm 以内で保持します。さらに最終公開前に **staging 上の GLB・FBX の両方を空シーンへ再読込して Python `float64` で距離・寸法・UV 数を再計測**し、片方のみに異常や精度逸脱があっても公開を中止（`verdict="FAIL"`・終了コード `2`・`outputs=null`・既存の GLB/FBX/PNG をバイト一致で保護）します。※ファイル内の幾何座標精度の保持と、ゲームエンジン側の float32 描画シェーダ精度は別個の問題です。
+>   - **外部メッシュ UV 和集合上限・`reproject_uv` 厳密検証・簡易 YAML コメント対応:** 明示した `mesh`（`.glb/.gltf/.fbx/.obj`）は既存 UV・シーム・範囲外 UV・材質参照を既定で保持します（UV 未設定オブジェクトのみ結合前に自動展開）。結合時はアクティブ UV 名が一致する場合も含め、早期リターン前に `compute_required_uv_layers()` で全 UV 名の和集合＋共通レイヤー要否を評価し、**Blender 再読込互換の上限 8 レイヤー**（一般的な glTF 2.0 仕様上限とは区別）を超える場合（`same9` / `different9`）は書き出し前に `uv_layer_limit_exceeded` で停止します（8 レイヤー以内の `same8` / `different8` は GLB・FBX 再読込後も 8 レイヤーを保持）。`reproject_uv` は厳密な真偽値のみを受け付け、PyYAML 非搭載時の簡易 YAML パーサー（`parse_simple_yaml()`）も引用符外の `# ...` インラインコメントを PyYAML 互換で除去し、引用符内の `#`（`'panel #1.obj'`）や空白無しの `false#literal`（文字列として拒否）を正しく扱います。
+>   - **スケール・縦横比非依存の 4 視点プレビューフレーミング:** `compute_preview_camera_framing()` が接地後 AABB の 8 頂点を各視点カメラ基底（`front` / `side` / `top` / `hero`）へ投影し、正射影 `ortho_scale`・透視距離（占有率 88%）・視点別 `clip_start`/`clip_end` を厳密算出することで、`1 m`〜`800 m` 超や細長形状でも 4 視点すべての見切れ・クリップ消失を防ぎます。
+>   - **単一ロック固定・取得失敗時の即時停止・4 ファイル一括保存:** すべての出力先書き込みは `TEMP`/`TMP`/`TMPDIR` に依存しない単一の既定ロック `<out_dir.parent>/.<out_dir.name>.multiview_qa_publish.lock`（または全プロセス共通の `lock_path`）で直列化します。取得失敗時は別パスへフォールバックせず即座に停止し（`OutputCommitLockDeniedError` / `OutputCommitLockTimeoutError`、既存ファイル・レポートを 1 バイトも変更せず終了コード `2`）、取得後の置換・復元・失敗レポート記録は同一ロック区間で完結します（二重失敗時は未復旧 `.bak` を保全して `RollbackIncompleteError`）。
 > - **ブラインド作業フォルダ保護:** `stage_blind_images()` は実行ごとの専用 `blind_<unique>` サブディレクトリを使用し、コピー途中で一部書き込み後に失敗した場合も今回分の残骸のみを除去して元画像・既存ファイル・過去実行分を保護します。
 
 ### 2. ヘッドレス Blender で 8 方向 QA シート撮影

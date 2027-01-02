@@ -66,6 +66,13 @@ OutputCommitLockError = _asm_qa.OutputCommitLockError
 RollbackIncompleteError = _asm_qa.RollbackIncompleteError
 build_mesh_bvh = _asm_qa.build_mesh_bvh
 evaluate_part_contact = _asm_qa.evaluate_part_contact
+BLENDER_MAX_UV_LAYERS = _asm_qa.BLENDER_MAX_UV_LAYERS
+split_float32_translation = _asm_qa.split_float32_translation
+compute_required_uv_layers = _asm_qa.compute_required_uv_layers
+compute_preview_camera_framing = _asm_qa.compute_preview_camera_framing
+strip_yaml_inline_comment = _asm_qa.strip_yaml_inline_comment
+parse_yaml_scalar = _asm_qa.parse_yaml_scalar
+parse_simple_yaml = _asm_qa.parse_simple_yaml
 
 
 class MeshImportError(RuntimeError):
@@ -82,86 +89,8 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def _parse_yaml_scalar(val: str) -> Any:
-    s = val.strip()
-    if s in ("null", "Null", "NULL", "~", ""):
-        return None
-    if s in ("true", "True"):
-        return True
-    if s in ("false", "False"):
-        return False
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-        return s[1:-1]
-    if s.startswith("[") and s.endswith("]"):
-        inner = s[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_yaml_scalar(part) for part in inner.split(",")]
-    try:
-        return int(s)
-    except ValueError:
-        pass
-    try:
-        return float(s)
-    except ValueError:
-        return s
-
-
-def _parse_simple_yaml(text: str) -> dict[str, Any]:
-    """Zero-dependency parser for structured YAML manifests (dicts, lists of dicts, inline lists)."""
-    lines: list[tuple[int, str]] = []
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        lines.append((indent, stripped))
-
-    def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
-        if idx >= len(lines):
-            return {}, idx
-        if lines[idx][1].startswith("- "):
-            arr: list[Any] = []
-            while idx < len(lines) and lines[idx][0] >= min_indent and lines[idx][1].startswith("- "):
-                item_indent = lines[idx][0]
-                rest = lines[idx][1][2:].strip()
-                idx += 1
-                if ":" in rest:
-                    k, v = rest.split(":", 1)
-                    obj: dict[str, Any] = {k.strip(): _parse_yaml_scalar(v) if v.strip() else None}
-                    while idx < len(lines) and lines[idx][0] > item_indent:
-                        sub_ind, sub_txt = lines[idx]
-                        if ":" in sub_txt:
-                            sk, sv = sub_txt.split(":", 1)
-                            idx += 1
-                            if sv.strip():
-                                obj[sk.strip()] = _parse_yaml_scalar(sv)
-                            else:
-                                child, idx = parse_block(idx, sub_ind + 1)
-                                obj[sk.strip()] = child
-                        else:
-                            idx += 1
-                    arr.append(obj)
-                else:
-                    arr.append(_parse_yaml_scalar(rest))
-            return arr, idx
-
-        out: dict[str, Any] = {}
-        while idx < len(lines) and lines[idx][0] >= min_indent:
-            ind, txt = lines[idx]
-            if txt.startswith("- ") or ":" not in txt:
-                break
-            k, v = txt.split(":", 1)
-            idx += 1
-            if v.strip():
-                out[k.strip()] = _parse_yaml_scalar(v)
-            else:
-                child, idx = parse_block(idx, ind + 1)
-                out[k.strip()] = child
-        return out, idx
-
-    parsed, _ = parse_block(0, 0)
-    return parsed if isinstance(parsed, dict) else {}
+_parse_yaml_scalar = parse_yaml_scalar
+_parse_simple_yaml = parse_simple_yaml
 
 
 def resolve_manifest_path(path: Path) -> Path:
@@ -181,12 +110,12 @@ def resolve_manifest_path(path: Path) -> Path:
     return resolved.resolve()
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
+def load_manifest(path: Path, *, use_simple_parser: bool = False) -> dict[str, Any]:
     resolved = resolve_manifest_path(path)
     text = resolved.read_text(encoding="utf-8")
     if resolved.suffix.lower() == ".json":
         return json.loads(text)
-    if yaml is not None:
+    if not use_simple_parser and yaml is not None:
         return yaml.safe_load(text) or {}
     return _parse_simple_yaml(text)
 
@@ -311,24 +240,32 @@ def prune_degenerate_mesh_geometry(mesh_data: bpy.types.Mesh) -> tuple[int, int]
 def _unify_imported_uv_layers(valid_meshes: list[bpy.types.Object], pid: str) -> str | None:
     """Ensure all `valid_meshes` share the same active UV layer at index 0 before joining.
 
-    If active UV layer names already match and sit at index 0 on every mesh, leaves layers
-    untouched and returns `None`. Otherwise prepends a collision-free unified UV channel at
-    index 0 (`active` + `active_render`) copied per loop from each mesh's active UV while
-    preserving all original named UV layers, seams, out-of-[0,1] UVs, and material UV refs.
-    Raises `MeshImportError` if unifying would exceed Blender's 8-UV-layer limit.
+    Computes the union of all existing UV layer names plus any required unified layer BEFORE
+    returning early, enforcing Blender's 8-UV-layer compatibility limit deterministically even
+    when meshes share the same active UV name at index 0.
     """
     def _active_uv_layer(mesh_data: bpy.types.Mesh):
         return mesh_data.uv_layers.active or (mesh_data.uv_layers[0] if len(mesh_data.uv_layers) > 0 else None)
 
-    active_names = {_active_uv_layer(m.data).name for m in valid_meshes if _active_uv_layer(m.data) is not None}
-    all_first_is_active = all(
-        len(m.data.uv_layers) > 0 and _active_uv_layer(m.data).name == m.data.uv_layers[0].name
+    mesh_uv_layers = [[l.name for l in m.data.uv_layers] for m in valid_meshes]
+    active_uv_names = [
+        (_active_uv_layer(m.data).name if _active_uv_layer(m.data) is not None else None)
         for m in valid_meshes
+    ]
+    required_count, needs_unified, existing_names_sorted = compute_required_uv_layers(
+        mesh_uv_layers, active_uv_names
     )
-    if len(active_names) <= 1 and all_first_is_active:
+    if required_count > BLENDER_MAX_UV_LAYERS:
+        raise MeshImportError(
+            f"uv_layer_limit_exceeded: part={pid} joined UV layers would require {required_count} channels "
+            f"(Blender compatibility limit={BLENDER_MAX_UV_LAYERS}, needs_unified={needs_unified}, "
+            f"existing={existing_names_sorted})"
+        )
+
+    if not needs_unified:
         return None
 
-    existing_names = {l.name for m in valid_meshes for l in m.data.uv_layers}
+    existing_names = set(existing_names_sorted)
     if "UVMap" not in existing_names:
         unified_uv_name = "UVMap"
     else:
@@ -339,11 +276,6 @@ def _unify_imported_uv_layers(valid_meshes: list[bpy.types.Object], pid: str) ->
                 unified_uv_name = cand
                 break
             suffix += 1
-    if len(existing_names) + 1 > 8:
-        raise MeshImportError(
-            f"uv_layer_limit_exceeded: part={pid} cannot unify distinct active UV layers "
-            f"without exceeding Blender's 8 UV layer limit (existing={sorted(existing_names)})"
-        )
 
     for m in valid_meshes:
         me = m.data
@@ -608,6 +540,219 @@ def extract_world_mesh(ob: bpy.types.Object) -> tuple[list[tuple[float, float, f
     verts = [(p.x, p.y, p.z) for p in (mw @ v.co for v in ob.data.vertices)]
     tris = [(int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])) for t in ob.data.loop_triangles]
     return verts, tris
+
+
+def _mat4_to_f64(mat: Matrix) -> list[list[float]]:
+    return [[float(mat[r][c]) for c in range(4)] for r in range(4)]
+
+
+def _matmul4_f64(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+    return [
+        [sum(a[r][k] * b[k][c] for k in range(4)) for c in range(4)]
+        for r in range(4)
+    ]
+
+
+def _object_world_matrix_f64(ob: bpy.types.Object) -> list[list[float]]:
+    """Compose an object's world transform in Python float64 to avoid float32 matrix_world rounding."""
+    chain: list[bpy.types.Object] = []
+    cur: bpy.types.Object | None = ob
+    while cur is not None:
+        chain.append(cur)
+        cur = cur.parent
+    chain.reverse()
+    if len(chain) == 1:
+        return _mat4_to_f64(ob.matrix_world)
+    acc = _mat4_to_f64(chain[0].matrix_world)
+    for node in chain[1:]:
+        acc = _matmul4_f64(acc, _mat4_to_f64(node.matrix_parent_inverse))
+        acc = _matmul4_f64(acc, _mat4_to_f64(node.matrix_basis))
+    return acc
+
+
+def extract_world_mesh_f64(ob: bpy.types.Object) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    """Transform local vertices by the hierarchy transform in Python float64 (no float32 world sum truncation)."""
+    ob.data.calc_loop_triangles()
+    m = _object_world_matrix_f64(ob)
+    m00, m01, m02, m03 = m[0]
+    m10, m11, m12, m13 = m[1]
+    m20, m21, m22, m23 = m[2]
+    verts: list[tuple[float, float, float]] = []
+    for v in ob.data.vertices:
+        vx, vy, vz = float(v.co[0]), float(v.co[1]), float(v.co[2])
+        verts.append(
+            (
+                m00 * vx + m01 * vy + m02 * vz + m03,
+                m10 * vx + m11 * vy + m12 * vz + m13,
+                m20 * vx + m21 * vy + m22 * vz + m23,
+            )
+        )
+    tris = [(int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])) for t in ob.data.loop_triangles]
+    return verts, tris
+
+
+def _verify_exported_assembly_reimport(
+    *,
+    fmt: str,
+    filepath: Path,
+    manifest_parts: list[dict[str, Any]],
+    qa_cfg: dict[str, Any],
+    expected_contacts: dict[tuple[str, str], float],
+    expected_world_aabbs: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]],
+    expected_local_extents: dict[str, float],
+    expected_uv_counts: dict[str, int],
+    expected_contact_count: int,
+) -> dict[str, Any]:
+    """Re-import a staged GLB or FBX into a clean empty Blender scene and re-verify contacts/bounds in float64."""
+    failures: list[str] = []
+    warnings: list[str] = []
+    contacts_summary: list[dict[str, Any]] = []
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    try:
+        if fmt == "glb":
+            ret = bpy.ops.import_scene.gltf(filepath=str(filepath))
+        elif fmt == "fbx":
+            ret = bpy.ops.import_scene.fbx(filepath=str(filepath))
+        else:
+            raise ValueError(f"Unsupported export verification format: {fmt}")
+    except Exception as exc:
+        failures.append(f"export_reimport_failed: format={fmt} file={filepath.name} reason={exc}")
+        return {"format": fmt, "passed": False, "contacts": [], "failures": failures, "warnings": warnings}
+
+    if not isinstance(ret, set) or "FINISHED" not in ret:
+        failures.append(f"export_reimport_failed: format={fmt} file={filepath.name} importer_returned={ret!r}")
+        return {"format": fmt, "passed": False, "contacts": [], "failures": failures, "warnings": warnings}
+
+    bpy.context.view_layer.update()
+
+    expected_ids = [str(p["id"]).strip() for p in manifest_parts]
+    expected_id_set = set(expected_ids)
+    mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+
+    reimp_by_id: dict[str, bpy.types.Object] = {}
+    for o in mesh_objs:
+        name = o.name
+        if name in reimp_by_id:
+            failures.append(f"export_duplicate_part: format={fmt} part={name}")
+            continue
+        if name not in expected_id_set:
+            failures.append(f"export_unexpected_part: format={fmt} part={name}")
+            continue
+        reimp_by_id[name] = o
+
+    for pid in expected_ids:
+        if pid not in reimp_by_id:
+            failures.append(f"export_missing_part: format={fmt} part={pid}")
+
+    reimp_bvhs: dict[str, Any] = {}
+    reimp_aabbs: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {}
+    bvh_errors: dict[str, str] = {}
+
+    for pid, ob in reimp_by_id.items():
+        try:
+            verts, tris = extract_world_mesh_f64(ob)
+            area_ok, area_err = validate_mesh_has_positive_area(verts, tris, pid)
+            if not area_ok and area_err is not None:
+                msg = f"export_reimport_geometry: format={fmt} {area_err}"
+                failures.append(msg)
+                bvh_errors[pid] = msg
+                continue
+            pos_tris, _ = filter_positive_area_triangles(verts, tris)
+            reimp_bvhs[pid] = build_mesh_bvh(verts, pos_tris)
+            reimp_aabbs[pid] = aabb_from_vertices_and_triangles(verts, pos_tris)
+
+            # Verify UV layers were not silently truncated on export/re-import
+            exp_uv = expected_uv_counts.get(pid, 0)
+            got_uv = len(ob.data.uv_layers)
+            if exp_uv > 0 and got_uv < exp_uv:
+                failures.append(
+                    f"export_uv_layer_loss: format={fmt} part={pid} expected={exp_uv} actual={got_uv}"
+                )
+
+            # Verify part world bounds match expected pre-export placement without drift
+            exp_min, exp_max = expected_world_aabbs[pid]
+            got_min, got_max = reimp_aabbs[pid]
+            pos_tol = max(1e-4, 2e-5 * expected_local_extents.get(pid, 0.0))
+            max_err = max(
+                max(abs(got_min[i] - exp_min[i]), abs(got_max[i] - exp_max[i]))
+                for i in range(3)
+            )
+            if max_err > pos_tol:
+                failures.append(
+                    f"export_precision_mismatch: format={fmt} part={pid} bounds_drift={max_err:.6f}m > "
+                    f"tol={pos_tol:.6f}m"
+                )
+        except Exception as exc:
+            msg = f"export_reimport_unmeasurable: format={fmt} part={pid} reason={exc}"
+            bvh_errors[pid] = msg
+            failures.append(msg)
+
+    max_gap_m = qa_cfg["max_parent_gap_m"]
+    max_ov_ratio = qa_cfg["max_part_overlap_ratio"]
+
+    for part in manifest_parts:
+        pid = str(part["id"]).strip()
+        raw_parent = part.get("parent")
+        if raw_parent is None:
+            continue
+        parent_id = str(raw_parent).strip()
+        if pid not in reimp_bvhs or parent_id not in reimp_bvhs:
+            failures.append(
+                f"export_unmeasurable_contact: format={fmt} part={pid} parent={parent_id}"
+            )
+            continue
+        cres = evaluate_part_contact(
+            part_id=pid,
+            parent_id=parent_id,
+            child_bvh=reimp_bvhs[pid],
+            parent_bvh=reimp_bvhs[parent_id],
+            child_aabb=reimp_aabbs[pid],
+            parent_aabb=reimp_aabbs[parent_id],
+            max_parent_gap_m=max_gap_m,
+            max_part_overlap_ratio=max_ov_ratio,
+        )
+        c_entry = dict(cres["contact"])
+        exp_gap = expected_contacts.get((pid, parent_id))
+        actual_gap = c_entry.get("mesh_gap_m")
+        drift_m: float | None = None
+        if exp_gap is not None and actual_gap is not None:
+            drift_m = abs(float(actual_gap) - float(exp_gap))
+            c_entry["drift_m"] = round(drift_m, 7)
+        contacts_summary.append(c_entry)
+
+        for cf in cres["failures"]:
+            failures.append(f"export_precision_mismatch: format={fmt} part={pid} parent={parent_id} ({cf})")
+        warnings.extend([f"export_reimport:{fmt}:{w}" for w in cres["warnings"]])
+
+        if drift_m is not None:
+            local_scale = max(expected_local_extents.get(pid, 0.0), expected_local_extents.get(parent_id, 0.0))
+            drift_tol = max(1e-4, 2e-5 * local_scale)
+            if drift_m > drift_tol:
+                failures.append(
+                    f"export_precision_mismatch: format={fmt} part={pid} parent={parent_id} "
+                    f"expected_gap={exp_gap:.7f}m actual_gap={actual_gap:.7f}m "
+                    f"drift={drift_m:.7f}m > tol={drift_tol:.7f}m"
+                )
+
+    if len(contacts_summary) != expected_contact_count and not bvh_errors and len(reimp_by_id) == len(expected_ids):
+        failures.append(
+            f"export_contact_count_mismatch: format={fmt} measured={len(contacts_summary)} expected={expected_contact_count}"
+        )
+
+    if len(reimp_aabbs) == len(expected_ids):
+        reimp_geom = evaluate_assembly_geometry(reimp_aabbs, qa_cfg)
+        for gf in reimp_geom["failures"]:
+            failures.append(f"export_geometry_mismatch: format={fmt} ({gf})")
+
+    return {
+        "format": fmt,
+        "passed": len(failures) == 0,
+        "part_count": len(reimp_by_id),
+        "contacts": contacts_summary,
+        "failures": failures,
+        "warnings": warnings,
+    }
 
 
 def _write_strict_report(preview_dir: Path, report: dict[str, Any]) -> int:
@@ -898,14 +1043,55 @@ def main() -> int:
             ob.select_set(True)
         bpy.context.view_layer.objects.active = next(iter(parts_by_id.values()))
 
-        # Set each part's exact world XY and grounded Z via node transform once for GLB/FBX export,
-        # without baking large coordinates into float32 vertices; restore in finally.
+        # Decompose each part's float64 target translation (wx, wy, gz) into an exact float32
+        # node translation plus a float64 residual applied to a temporary export mesh copy,
+        # preventing float32 node rounding from distorting gaps at distant coordinates (+/-4,096 m).
         saved_world_mats = {pid: ob.matrix_world.copy() for pid, ob in parts_by_id.items()}
+        saved_mesh_data: dict[str, bpy.types.Mesh] = {}
+        temp_export_meshes: list[bpy.types.Mesh] = []
+        expected_uv_counts = {pid: len(ob.data.uv_layers) for pid, ob in parts_by_id.items()}
+        expected_local_extents: dict[str, float] = {}
+        for pid, (lverts, _ltris) in local_meshes.items():
+            expected_local_extents[pid] = max(
+                (max(abs(v[0]), abs(v[1]), abs(v[2])) for v in lverts),
+                default=0.0,
+            )
+        expected_world_aabbs = {
+            pid: (
+                (
+                    post_aabbs_tuples[pid][0][0] + _origin[0],
+                    post_aabbs_tuples[pid][0][1] + _origin[1],
+                    post_aabbs_tuples[pid][0][2],
+                ),
+                (
+                    post_aabbs_tuples[pid][1][0] + _origin[0],
+                    post_aabbs_tuples[pid][1][1] + _origin[1],
+                    post_aabbs_tuples[pid][1][2],
+                ),
+            )
+            for pid in parts_by_id
+        }
+        expected_contacts = {
+            (str(c["part"]), str(c["parent"])): float(c["mesh_gap_m"])
+            for c in contacts
+            if c.get("mesh_gap_m") is not None
+        }
         try:
             for pid, ob in parts_by_id.items():
                 wx, wy, _wz = part_locations[pid]
                 gz = grounded_offsets[pid][2]
-                ob.matrix_world = Matrix.Translation(Vector((wx, wy, gz)))
+                node_f32, residual = split_float32_translation((wx, wy, gz))
+                ob.matrix_world = Matrix.Translation(Vector(node_f32))
+                if any(r != 0.0 for r in residual):
+                    rx, ry, rz = residual
+                    orig_me = ob.data
+                    saved_mesh_data[pid] = orig_me
+                    scratch_me = orig_me.copy()
+                    for v in scratch_me.vertices:
+                        v.co = Vector((float(v.co.x) + rx, float(v.co.y) + ry, float(v.co.z) + rz))
+                    scratch_me.update()
+                    ob.data = scratch_me
+                    temp_export_meshes.append(scratch_me)
             bpy.context.view_layer.update()
 
             ret_glb = bpy.ops.export_scene.gltf(
@@ -920,11 +1106,16 @@ def main() -> int:
             if not isinstance(ret_fbx, set) or "FINISHED" not in ret_fbx:
                 raise RuntimeError(f"FBX exporter did not finish cleanly: {ret_fbx!r}")
         finally:
+            for pid, orig_me in saved_mesh_data.items():
+                parts_by_id[pid].data = orig_me
+            for scratch_me in temp_export_meshes:
+                bpy.data.meshes.remove(scratch_me)
             for pid, ob in parts_by_id.items():
                 ob.matrix_world = saved_world_mats[pid]
             bpy.context.view_layer.update()
 
         # Place parts in the grounded local frame matching g_min/g_max for 4-view Cycles preview
+        preview_failures: list[str] = []
         try:
             for pid, ob in parts_by_id.items():
                 ob.matrix_world = Matrix.Translation(Vector(grounded_offsets[pid]))
@@ -946,7 +1137,7 @@ def main() -> int:
 
             dims = g_max - g_min
             center = (g_min + g_max) * 0.5
-            md = max(dims.x, dims.y, dims.z, 0.05)
+            md = max(dims.x, dims.y, dims.z, 1e-3)
             for lname, dv, e_mul in [("Key", (1.2, -1.4, 1.5), 140.0), ("Fill", (-1.4, -1.0, 1.1), 80.0)]:
                 ld = bpy.data.lights.new(lname, type="AREA")
                 ld.size = md * 1.3
@@ -957,27 +1148,47 @@ def main() -> int:
                 lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
 
             cam_d = bpy.data.cameras.new("AsmCam")
-            cam_d.clip_start = 0.001
+            cam_d.sensor_width = 36.0
+            cam_d.sensor_fit = "AUTO"
             cam_o = bpy.data.objects.new("AsmCam", cam_d)
             bpy.context.collection.objects.link(cam_o)
             scene.camera = cam_o
 
+            g_min_t = (float(g_min.x), float(g_min.y), float(g_min.z))
+            g_max_t = (float(g_max.x), float(g_max.y), float(g_max.z))
             tiles: list[Path] = []
             for vn, ct, dv in [
-                ("front", "ORTHO", Vector((0, -1, 0))),
-                ("side", "ORTHO", Vector((1, 0, 0))),
-                ("top", "ORTHO", Vector((0, 0, 1))),
-                ("hero", "PERSP", Vector((0.75, -1.0, 0.55)).normalized()),
+                ("front", "ORTHO", (0.0, -1.0, 0.0)),
+                ("side", "ORTHO", (1.0, 0.0, 0.0)),
+                ("top", "ORTHO", (0.0, 0.0, 1.0)),
+                ("hero", "PERSP", (0.75, -1.0, 0.55)),
             ]:
+                up_t = (0.0, 1.0, 0.0) if vn == "top" else (0.0, 0.0, 1.0)
+                framing = compute_preview_camera_framing(
+                    g_min_t,
+                    g_max_t,
+                    dv,
+                    up_t,
+                    is_ortho=(ct == "ORTHO"),
+                    fill=0.88,
+                    lens_mm=50.0,
+                    sensor_mm=36.0,
+                    aspect=1.0,
+                )
+                if not framing["in_frustum"]:
+                    preview_failures.append(
+                        f"preview_framing_clipped: view={vn} clip=({framing['clip_start']:.6g},{framing['clip_end']:.6g}) "
+                        f"depth=({framing['min_depth']:.6g},{framing['max_depth']:.6g}) "
+                        f"ndc_max=({framing['ndc_x_max']:.4f},{framing['ndc_y_max']:.4f})"
+                    )
                 cam_d.type = ct
+                cam_d.clip_start = float(framing["clip_start"])
+                cam_d.clip_end = float(framing["clip_end"])
                 if ct == "ORTHO":
-                    cam_d.ortho_scale = md * 1.22
-                    loc = center + dv * (md * 2.5)
+                    cam_d.ortho_scale = float(framing["ortho_scale"])
                 else:
                     cam_d.lens = 50.0
-                    loc = center + dv * (md * 1.85)
-                up = Vector((0, 1, 0)) if vn == "top" else Vector((0, 0, 1))
-                aim_cam(cam_o, loc, center, up)
+                aim_cam(cam_o, Vector(framing["location"]), Vector(framing["target"]), Vector(framing["up"]))
                 out_p = stage_tmp / f"asm_{vn}.png"
                 scene.render.filepath = str(out_p)
                 bpy.ops.render.render(write_still=True)
@@ -987,6 +1198,42 @@ def main() -> int:
             for pid, ob in parts_by_id.items():
                 ob.matrix_world = saved_world_mats[pid]
             bpy.context.view_layer.update()
+
+        # Mandatory pre-publish re-import QA on BOTH staged GLB and staged FBX in isolated empty scenes.
+        # Any precision drift, missing/shifted part, or single-format export fault fails closed BEFORE
+        # touching any previously accepted Models/ or Preview/ outputs.
+        reimport_glb = _verify_exported_assembly_reimport(
+            fmt="glb",
+            filepath=stage_glb,
+            manifest_parts=list(manifest.get("parts", [])),
+            qa_cfg=qa_cfg,
+            expected_contacts=expected_contacts,
+            expected_world_aabbs=expected_world_aabbs,
+            expected_local_extents=expected_local_extents,
+            expected_uv_counts=expected_uv_counts,
+            expected_contact_count=manifest_check["expected_contact_count"],
+        )
+        reimport_fbx = _verify_exported_assembly_reimport(
+            fmt="fbx",
+            filepath=stage_fbx,
+            manifest_parts=list(manifest.get("parts", [])),
+            qa_cfg=qa_cfg,
+            expected_contacts=expected_contacts,
+            expected_world_aabbs=expected_world_aabbs,
+            expected_local_extents=expected_local_extents,
+            expected_uv_counts=expected_uv_counts,
+            expected_contact_count=manifest_check["expected_contact_count"],
+        )
+        report["export_reimport_qa"] = {
+            "glb": reimport_glb,
+            "fbx": reimport_fbx,
+        }
+        post_export_failures = list(preview_failures) + reimport_glb["failures"] + reimport_fbx["failures"]
+        if post_export_failures:
+            report["verdict"] = "FAIL"
+            report["failures"].extend(post_export_failures)
+            report["outputs"] = {"glb": None, "fbx": None, "preview_sheet": None}
+            return _write_locked_report(out_dir, preview_dir, report)
 
         # Stage the success QA report alongside GLB, FBX & preview sheet so all 4 files
         # commit together under one rollback transaction; if saving the report fails, all
